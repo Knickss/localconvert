@@ -1,0 +1,167 @@
+# Architecture & Android-Readiness Playbook
+
+> **Living Engineering Document:** This file defines the technical architecture of **Toolkit** with a specific mandate: **prevent Windows-only shortcuts today from becoming painful rewrites when shipping the Android version later.**
+>
+> **Instruction for All Coding Agents:** Read this entire document before adding crates, native C/C++ dependencies, Tauri commands, file I/O paths, or UI workflows. Whenever you discover a new cross-platform constraint, format quirk, or architectural trade-off during development, **append a dated note to Section 7 (Living Agent Log)**.
+
+---
+
+## 1. High-Level Workspace Architecture
+
+To guarantee that business logic stays portable to Android (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`), **processing logic must never live directly inside `src-tauri/`**.
+
+Instead, the repository is divided into strict layers:
+
+```text
+toolkit/
+├── docs/
+│   ├── VISION.md                  # Product vision, roadmap, and Iteration 1 format catalog
+│   └── ARCHITECTURE.md            # Cross-platform architecture & living agent notes (this file)
+├── crates/
+│   ├── toolkit-core/              # 100% Cross-Platform Rust Core (ZERO tauri or Win32 APIs!)
+│   │   ├── src/formats/           # Magic-byte + extension detection, 12-format registry, capability matrix
+│   │   ├── src/ir/                # Unified Intermediate Document AST (DocumentIR)
+│   │   ├── src/engines/           # Tier 1 native/FFI converters & traits for pluggable engines
+│   │   ├── src/jobs/              # Async/thread-pool scheduler, cancellation tokens, progress events
+│   │   └── src/io/                # Stream/Seek abstractions & self-cleaning temp workspace manager
+│   └── toolkit-desktop-ext/       # Optional desktop-only adapters (external CLI bridges, Explorer hooks)
+├── src-tauri/                     # Thin Tauri v2 Shell (IPC commands, capabilities, OS storage glue)
+└── src/                           # React + TypeScript + Vite + Tailwind CSS + shadcn/ui
+    ├── components/ui/             # Touch- & pointer-safe shadcn/ui primitives
+    ├── features/                  # Tool modules (documents/, pdf/, scrubber/, crypto/, hash/, qr/)
+    └── lib/platform/              # Frontend PlatformBridge (file pickers, share/reveal, viewport hooks)
+```
+
+### The Golden Compilation Rule
+`crates/toolkit-core` must compile cleanly for `aarch64-linux-android` at every milestone—even while we are only shipping the Windows `.exe`. Running `cargo check --package toolkit-core --target aarch64-linux-android` catches accidental Windows-only dependencies immediately.
+
+---
+
+## 2. Trap #1: The Document Engine Trap (Desktop CLI Subprocesses vs. Android Sandbox)
+
+### Why This Is a Major Trap
+Web services like CloudConvert support document conversions by running massive Linux server suites—**LibreOffice Headless**, **TeX Live**, and **Pandoc** (~2+ GB combined).
+
+If we build Windows Iteration 1 by shelling out to `Command::new("soffice.exe")`, `pdflatex.exe`, or `pandoc.exe`:
+1. **Desktop bloat:** Bundling full LibreOffice + TeX Live turns a 10 MB `.exe` into a >1 GB installer.
+2. **Hard Android blocker:** Starting in Android 10 (API 29+), Android's SELinux `W^X` policy **blocks executing standalone CLI binaries** from writable directories, and LibreOffice Headless / TeX Live cannot be shipped inside a lightweight Android APK.
+
+### Crucial Android Distinction & Why Format Pruning Matters
+1. **CLI Binaries Are Blocked, Native Rust / `.so` Libraries Are Allowed:** Android forbids spawning arbitrary standalone `.exe`/ELF subprocesses, *but* natively allows pure-Rust crates and permissively licensed C/C++ libraries compiled via Android NDK (`cargo-ndk`) into `.so` shared libraries.
+2. **Zero Legacy C++ / GPL Bloat via Curated Format Scope:** By pruning 11 dead/regional formats (`SDW`, `LWP`, `WPS`, `ABW`, `ZABW`, `DOT`, `WPD`, `HWP`, `HWPX`, `DJVU`, `RST`), we eliminate legacy C++ decoders (`libwpd`, `libwps`, `libstaroffice`) and GPL-encumbered `DjVuLibre`. Every single remaining format can be handled cleanly in **Pure Rust** (plus optional permissively licensed **Pdfium**)!
+
+### Our Solution: Pluggable Conversion Architecture + `DocumentIR` (8 Core + 4 Input-Only)
+
+1. **Unified Intermediate Document Representation (`DocumentIR`):**
+   * Instead of writing $12 \times 8$ pairwise converters by hand, structured formats parse into a unified `DocumentIR` (metadata, styled paragraphs, headings, inline runs, tables, lists, embedded images, page breaks, math blocks, footnotes) and serialize out to our **8 Core Output Writers** (`PDF`, `DOCX`, `ODT`, `RTF`, `HTML`, `MD`, `TXT`, `TEX`).
+   * $12$ readers + $8$ writers yields full cross-conversion coverage with clean, testable code.
+
+2. **Tier 1 — Portable Embedded Engines (100% Windows + Android Parity):**
+   * **Core Markup, Text & Open-XML Formats (`DOCX`, `ODT`, `RTF`, `HTML`, `MD`, `TXT` — Two-Way):**
+     * Handled in pure Rust (`zip`, `quick-xml`, `pulldown-cmark`, HTML DOM parsers, RTF lexer/emitter, and OpenXML / ODF readers & writers).
+   * **Offline PDF Typesetting & LaTeX (`* → PDF`, `TEX ↔ DocumentIR`, `TEX → PDF`):**
+     * Use **Typst** (`typst` + `typst-pdf` in pure Rust) paired with `mitex` (LaTeX-to-Typst transpilation in Rust) instead of a 4 GB TeX Live installation. Typst compiles natively to both Windows and Android and renders print-ready PDFs with math, tables, and pagination in milliseconds.
+   * **PDF Inspection & Reconstruction (`PDF → DOCX / ODT / HTML / MD / RTF / TXT / TEX`):**
+     * Pure-Rust PDF object/text parsers (`lopdf` / `pdf-extract`) and/or FFI-linked **Pdfium** (`pdfium-render`, using `pdfium.dll` on Windows and `libpdfium.so` on Android; Apache-2.0/BSD licensed) for accurate glyph coordinates, paragraph/table grouping, and embedded image extraction.
+   * **Input-Only Rescue Formats (`DOCM`, `DOTX`, `DOC`, `PAGES` → Core Outputs):**
+     * **`DOCM` & `DOTX`:** Share the exact pure-Rust `DOCX` OpenXML ZIP reader while automatically ignoring/stripping `vbaProject.bin` macro payloads for safe output.
+     * **`DOC` (Word 97–2003 Binary):** Read via the pure-Rust `cfb` (OLE2 Compound File Binary) crate by parsing the Word `FIB` (File Information Block) and `PieceTable` text/style streams into `DocumentIR`.
+     * **`PAGES` (Apple Pages):** Read via pure-Rust `zip`: supports extracting the embedded `QuickLook/Preview.pdf` directly for instant high-fidelity `PAGES → PDF` rescue, plus Snappy-compressed `.iwa` Protobuf text/structure extraction into `DocumentIR` for editable `PAGES → DOCX / TXT / MD`.
+
+3. **Tier 2 — Optional Desktop Power Adapters (`toolkit-desktop-ext`):**
+   * Implemented via the same `ConversionEngine` trait, Windows can *optionally* detect if the user already has local installations of **LibreOffice**, **Microsoft Word**, or **Pandoc** to offer an optional *"Desktop High-Fidelity Layout Engine"* toggle for complex legacy `.doc` or macro layouts—without ever making the core app depend on them.
+
+4. **Dynamic Runtime Capability Matrix (Never Hardcode Pairs in React):**
+   * The frontend calls `invoke("get_conversion_matrix")` at startup.
+   * Rust returns every supported `(source_format, target_format, role: TwoWay | InputOnly, engine_tier, configurable_options)` available on the current OS—ensuring input-only formats (`DOC`, `DOCM`, `DOTX`, `PAGES`) never appear in target dropdowns and Android/Windows UI stays 100% synchronized with backend capabilities.
+
+---
+
+## 3. Trap #2: Windows File Paths (`D:\...`) vs. Android Scoped Storage (`content://...`)
+
+### Why This Is a Trap
+On Windows, file pickers and drag-and-drop give raw paths like `D:\Documents\report.docx`, and naive code passes `String` paths everywhere and calls `std::fs::File::open(&path)`.
+On Android 10–15+, **Scoped Storage (SAF)** returns opaque content URIs (`content://com.android.providers.downloads.documents/...`). `std::fs::File::open("content://...")` **will fail with `FileNotFound`**!
+
+### Our Solution: Input/Output Handles & Managed Staging Workspace
+1. **Abstract File Descriptors (`InputSource` / `OutputTarget`):**
+   * All Tauri commands accept a platform-neutral `FileDescriptor` struct (holding either a native `path` on desktop or a `uri` + display filename + byte size on Android).
+2. **Seekable Temp Workspace for Archive Formats:**
+   * Formats like `PDF`, `DOCX`, `DOCM`, `DOTX`, `ODT`, and `PAGES` require **random-access seeking (`Read + Seek`)** (ZIP central directories live at the *end* of the file; PDF `xref` tables live at the *end* of the file).
+   * On Windows, `InputSource` opens `std::fs::File` directly (zero copy).
+   * On Android, `InputSource` converts the `content://` URI via Android `ContentResolver` into a native `ParcelFileDescriptor` (`File::from_raw_fd`) when seekable, or streams it once into the app's private sandboxed cache directory (`app_cache_dir()/staging/<job_id>/`).
+3. **RAII Auto-Purge Guard (`TempJobDir`):**
+   * Every conversion job gets an isolated staging directory wrapped in a Rust `Drop` guard. Whether a job succeeds, fails, or is canceled, intermediate files are immediately unlinked on `Drop`—and on startup, any orphaned staging folder from a power loss is swept clean.
+
+---
+
+## 4. Trap #3: IPC Memory Bottlenecks, Concurrency & Mobile Lifecycle
+
+### 1. The Zero-Byte IPC Rule
+* **Never** serialize raw file bytes (`Vec<u8>`, `Uint8Array`, or Base64 strings) across Tauri `invoke()` JSON calls. Passing a 150 MB PDF over WebView IPC balloons memory 3–4× and crashes Android System WebView.
+* **Rule:** Only lightweight control payloads, file handles/URIs, and progress structs (`{ job_id, percent, stage }`) cross the JS ↔ Rust bridge (using Tauri v2 `Channel` streaming for high-frequency progress updates).
+
+### 2. Platform-Tuned Job Concurrency (`JobScheduler`)
+* Converting 20 documents across 16 threads is great on a desktop Ryzen/Core CPU with 32 GB RAM, but running 8 heavy PDF rasterizations simultaneously on an Android phone triggers Android's **LMKD (Low Memory Killer Daemon)** and terminates the app immediately.
+* `JobScheduler` must configure worker concurrency via a `PlatformResourceProfile`:
+  * **Windows Desktop:** `max(1, logical_cpus - 1)` concurrent jobs.
+  * **Android Mobile:** `1` to `2` concurrent heavy jobs, bounded chunk buffers (`64 KB–256 KB` streaming buffers).
+
+### 3. Cooperative Cancellation & Android Background Execution
+* Every long-running loop in `toolkit-core` must check a `CancellationToken` between pages/chunks so clicking **Cancel** stops CPU/disk work immediately rather than letting orphaned threads run.
+* **Android Foreground Service Hook:** On Windows, minimizing the app keeps threads running normally. On Android, switching apps suspends background execution within seconds. Because all conversions go through `JobScheduler`, our Android target will attach a thin Android **Foreground Service** notification whenever `active_jobs > 0` so multi-file batches finish reliably even if the user switches apps.
+
+---
+
+## 5. Trap #4: Font Availability in Offline Document Conversion
+
+### Why This Breaks on Android
+When converting `DOCX`, `HTML`, `MD`, `RTF`, or `TEX` → `PDF` on Windows, developers often rely on `C:\Windows\Fonts` (`Arial`, `Calibri`, `Times New Roman`, `Consolas`, `Segoe UI`).
+**Android does not have Microsoft Windows fonts** (typically only `Roboto` and `Noto` variants, often in vendor-specific paths). Assuming system fonts exist causes missing glyphs (`□□□` tofu boxes), broken line wrapping, or panics on Android.
+
+### Our Solution: `FontProvider` + Bundled Metric-Compatible Fallback Fonts
+* `toolkit-core` resolves fonts through a `FontProvider` trait:
+  1. Embedded fonts inside the source document itself (e.g., embedded fonts in `DOCX`/`ODT`/`PDF`).
+  2. Compact bundled open-source metric-compatible fallback fonts (e.g., Liberation Sans/Serif/Mono or Inter + JetBrains Mono) packaged directly as app resources so baseline Latin/math PDF rendering looks **identical** on Windows and Android offline.
+  3. Optional OS system font scanning (`C:\Windows\Fonts` on Windows, `/system/fonts` on Android) for CJK and regional scripts.
+
+---
+
+## 6. Trap #5: Future Roadmap Traps to Pre-Empt Now
+
+Even though Iteration 1 is Document Conversion, keep these rules intact so future modules slot in cleanly:
+
+1. **Audio & Video (`MediaEngine` Trait):**
+   * Never scatter `Command::new("ffmpeg")` calls outside an adapter crate. Define a `MediaEngine` trait in `toolkit-core`: Windows can use an `ffmpeg.exe` sidecar (or `ffmpeg-next`), while Android implements the trait via JNI-linked FFmpeg `.so` libraries or Android `MediaCodec`.
+2. **PDF Redaction Integrity:**
+   * True redaction must parse and rewrite PDF content streams to delete underlying text/image operators inside the bounding box *and* strip incremental-save revisions + XMP metadata—never draw an opaque rectangle over live text.
+3. **Secure File Shredder Honesty on SSDs & Android Flash:**
+   * Modern NVMe SSDs and Android UFS/eMMC flash controllers use Copy-on-Write wear-leveling; logical overwrites do not guarantee physical NAND block erasure, and Android SAF `content://` URIs disallow block-level in-place overwriting. Keep shredder capabilities behind a `ShredCapability` check and surface transparent UX warnings recommending **Local File Encryption** before storing files on flash/cloud media.
+4. **Frontend UI Rules (`shadcn/ui` + Tailwind):**
+   * Isolate OS calls (`pickFiles`, `pickOutputFolder`, `revealOrShareOutput`) behind `src/lib/platform/bridge.ts` (e.g., *"Show in File Explorer"* on Windows maps to *"Share / Save to Downloads"* on Android).
+   * Support Android incoming **Share Intents** (`ACTION_SEND` / `ACTION_VIEW`) through the exact same `enqueueFiles()` store action as Windows drag-and-drop.
+   * No hover-only actions (`:hover` without touch trigger), no right-click-only actions, minimum `44px` touch targets on mobile breakpoints, use `100dvh` (not `100vh`), and respect `env(safe-area-inset-*)`.
+
+---
+
+## 7. Living Agent Log & Cross-Platform Notes
+
+> **How to Use This Section (Required for All Agents):**
+> Whenever you implement a feature, evaluate a Rust crate, bind a C library, or uncover an OS/format edge case that affects performance, security, or future Android compatibility, add a concise entry below using the format:
+> `### [YYYY-MM-DD] Topic — Short Summary`
+> Include: **Context**, **Decision / Constraint**, and **Android Impact**.
+
+### [2026-12-14] Architecture Baseline — Workspace Split & Cross-Platform Core
+* **Context:** Project initialized targeting Tauri v2 + Rust + React/TypeScript + Tailwind + `shadcn/ui`, shipping Windows `.exe` first and Android `.apk`/`.aab` next.
+* **Decision / Constraint:**
+  * All portable conversion logic will reside in `crates/toolkit-core` with zero dependencies on `tauri` or Windows-specific crates (`windows-sys`, `winapi`).
+  * Conversions will use a `DocumentIR` intermediate AST + pluggable `ConversionEngine` traits + Typst (`typst-pdf`) for native pure-Rust PDF typesetting rather than relying on heavyweight CLI installations like LibreOffice or TeX Live.
+* **Android Impact:** Prevents hitting Android 10+ SELinux `W^X` CLI execution blocks, prevents Scoped Storage `content://` path failures, and ensures the React frontend dynamically queries supported format pairs at runtime.
+
+### [2026-12-14] Iteration 1 Format Pruning — 23 CloudConvert Formats Trimmed to 8 Core + 4 Input-Only
+* **Context:** Audited CloudConvert's 23 document formats against real-world modern usage, cross-platform library maturity, and open-source license compatibility.
+* **Decision / Constraint:**
+  * **8 Core Two-Way Formats (`Input ↔ Output`):** `PDF`, `DOCX`, `ODT`, `RTF`, `HTML`, `MD`, `TXT`, `TEX`.
+  * **4 Input-Only Rescue Formats (`Input → Core Output`):** `DOC`, `DOCM`, `DOTX`, `PAGES` (never exposed as target output formats).
+  * **11 Dropped Formats:** `SDW`, `LWP`, `WPS`, `ABW`, `ZABW`, `DOT`, `WPD`, `HWP`, `HWPX`, `DJVU`, `RST`. Do **not** pull in C++ legacy filter libraries (`libwpd`, `libwps`, `libstaroffice`) or GPLv2 `DjVuLibre`.
+* **Android Impact:** Eliminates legacy C++ NDK cross-compilation headaches and GPL license contamination; allows the entire Tier 1 document engine to build cleanly in **Pure Rust** (plus optional Apache/BSD-licensed Pdfium `.dll`/`.so`) across Windows and Android.
