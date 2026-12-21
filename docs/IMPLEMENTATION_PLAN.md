@@ -27,7 +27,7 @@
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[x] Completed` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[x] Completed` |
 | **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[x] Completed` |
-| **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[ ] Pending` |
+| **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[x] Completed` |
 
 ---
 
@@ -244,16 +244,16 @@ Connect the full `toolkit-core` document conversion engine to the React UI with 
 Compile and optimize the production Windows `.exe` and installer, set up automated GitHub Releases workflows, add a public `README.md` with a direct download link, and publish the `v0.1.0` GitHub Release page on `Knickss/localconvert` so downloading the `.exe` is effortless.
 
 ### Implementation Tasks
-- [ ] **Production Binary & Installer Configuration:**
+- [x] **Production Binary & Installer Configuration:**
   - Tune Cargo `[profile.release]` (`lto = true`, `codegen-units = 1`, `strip = true`) for compact binary size and peak conversion speed.
   - Verify Windows bundle metadata in `src-tauri/tauri.conf.json` (version `0.1.0`, publisher/description metadata, Vault Emerald `.ico`, NSIS setup `.exe` target) and run a clean production `tauri build`.
   - Generate `SHA256SUMS.txt` checksums for the built Windows NSIS setup `.exe` and standalone `localconvert.exe` so users can verify download integrity.
-- [ ] **GitHub Actions CI & Automated Release Workflow (`.github/workflows/`):**
+- [x] **GitHub Actions CI & Automated Release Workflow (`.github/workflows/`):**
   - `ci.yml`: Runs `cargo test --workspace`, `cargo check -p toolkit-core --target aarch64-linux-android`, and frontend type-check/build on pushes and PRs.
   - `release.yml`: Triggered on `v*` tags (and `workflow_dispatch`); builds the Windows release binaries on `windows-latest`, generates `SHA256SUMS.txt`, and uploads the `.exe` artifacts directly to the GitHub Releases page so future versions publish automatically.
-- [ ] **Public `README.md` with Direct Download Access:**
+- [x] **Public `README.md` with Direct Download Access:**
   - Create a concise root `README.md` featuring a prominent **Download for Windows (`.exe`)** link pointing straight to `https://github.com/Knickss/localconvert/releases/latest`, offline privacy highlights, the v0.1 12-format document support table, and local build instructions.
-- [ ] **Publish `v0.1.0` on GitHub Releases *(with user confirmation before push/release per `AGENTS.md`)*:**
+- [x] **Publish `v0.1.0` on GitHub Releases *(with user confirmation before push/release per `AGENTS.md`)*:**
   - Once confirmed by the user, tag `v0.1.0` and publish the GitHub Release via `gh release create v0.1.0` attaching the Windows installer `.exe`, standalone portable `localconvert.exe`, and `SHA256SUMS.txt` with clean release notes.
 
 ### Verification & Exit Criteria

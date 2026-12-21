@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (defaults to v<version> from tauri.conf.json)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: |
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests and Android portability check
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --package toolkit-core --target aarch64-linux-android
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer and standalone executable
+        run: |
+          npx tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage release artifacts and generate SHA256SUMS.txt
+        run: |
+          $assetsDir = Join-Path $PWD "release-assets"
+          if (Test-Path $assetsDir) {
+            Remove-Item -Recurse -Force $assetsDir
+          }
+          New-Item -ItemType Directory -Path $assetsDir | Out-Null
+
+          $standalone = "target/release/localconvert.exe"
+          if (-not (Test-Path $standalone)) {
+            throw "Standalone executable not found at $standalone"
+          }
+          Copy-Item -Path $standalone -Destination $assetsDir
+
+          $nsisFiles = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue
+          if (-not $nsisFiles) {
+            throw "No NSIS setup executable (*-setup.exe) found in target/release/bundle/nsis"
+          }
+          foreach ($installer in $nsisFiles) {
+            Copy-Item -Path $installer.FullName -Destination $assetsDir
+          }
+
+          $sumLines = Get-ChildItem -Path $assetsDir -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+
+          $sumsPath = Join-Path $assetsDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Staged release assets:"
+          Get-ChildItem -Path $assetsDir -File | Format-Table Name, Length -AutoSize
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content -Path $sumsPath
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:REF_TYPE -eq "tag" -and -not [string]::IsNullOrWhiteSpace($env:REF_NAME)) {
+            $resolved = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $resolved = $env:INPUT_TAG.Trim()
+          } else {
+            $tauriConfig = Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+            $resolved = "v$($tauriConfig.version)"
+          }
+          Write-Host "Resolved release tag: $resolved"
+          "value=$resolved" >> $env:GITHUB_OUTPUT
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $files = Get-ChildItem -Path "release-assets" -File | Sort-Object Name | ForEach-Object { $_.FullName }
+          if (-not $files) {
+            throw "No files found in release-assets to upload."
+          }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "LocalConvert $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
