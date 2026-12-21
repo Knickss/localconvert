@@ -10,6 +10,13 @@ use crate::formats::{DocFormat, EngineTier, FormatRole};
 use crate::io::TempJobDir;
 use crate::ir::DocumentIR;
 
+pub mod html;
+pub mod md;
+pub mod rtf;
+pub mod tex;
+mod text_util;
+pub mod txt;
+
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
@@ -115,6 +122,29 @@ pub struct ConverterRegistry {
 impl ConverterRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_builtin_engines() -> Self {
+        let mut registry = Self::new();
+        registry.register_text_markup_engines();
+        registry
+    }
+
+    pub fn register_text_markup_engines(&mut self) {
+        self.register_reader(Arc::new(txt::TxtReader));
+        let _ = self.register_writer(Arc::new(txt::TxtWriter));
+
+        self.register_reader(Arc::new(md::MarkdownReader));
+        let _ = self.register_writer(Arc::new(md::MarkdownWriter));
+
+        self.register_reader(Arc::new(html::HtmlReader));
+        let _ = self.register_writer(Arc::new(html::HtmlWriter));
+
+        self.register_reader(Arc::new(rtf::RtfReader));
+        let _ = self.register_writer(Arc::new(rtf::RtfWriter));
+
+        self.register_reader(Arc::new(tex::LatexReader));
+        let _ = self.register_writer(Arc::new(tex::LatexWriter));
     }
 
     pub fn register_reader(&mut self, reader: Arc<dyn DocumentReader>) {

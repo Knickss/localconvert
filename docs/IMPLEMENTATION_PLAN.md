@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | **Phase 1** | Workspace Scaffold, Icons, Offline Tauri Shell & `toolkit-core` Foundation | `[x] Completed` |
 | **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[x] Completed` |
-| **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[ ] Pending` |
+| **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[x] Completed` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[ ] Pending` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[ ] Pending` |
 | **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[ ] Pending` |
@@ -130,22 +130,22 @@ Build the complete responsive frontend UI shell, dark-default theme toggle, side
 Implement full two-way `DocumentReader` and `DocumentWriter` engines in `crates/toolkit-core` for all 5 text, markup, and typesetting formats via `DocumentIR`.
 
 ### Implementation Tasks
-- [ ] **`TXT` Reader & Writer:**
+- [x] **`TXT` Reader & Writer:**
   - Reader: Detect character encoding (`UTF-8`, `UTF-16LE/BE` BOM, `Windows-1252` fallback via `encoding_rs`), normalize line endings, and segment double-newline paragraphs & lists into `DocumentIR`.
   - Writer: Emit clean UTF-8 plain text preserving heading spacing, list bullets/numbering, and readable ASCII/tabulated table alignment.
-- [ ] **`MD` (Markdown) Reader & Writer:**
+- [x] **`MD` (Markdown) Reader & Writer:**
   - Reader: Parse CommonMark + GFM extensions (`pulldown-cmark`: headings, bold/italic/strikethrough/code/links, nested lists, GFM tables, fenced code blocks, math spans/blocks, local/data-URI images) into `DocumentIR`.
   - Writer: Serialize `DocumentIR` back into clean, idiomatic GitHub-Flavored Markdown.
-- [ ] **`HTML` Reader & Writer:**
+- [x] **`HTML` Reader & Writer:**
   - Reader: Parse HTML documents/fragments (`scraper` / `html5ever`), ignore `<script>`/`<style>` noise, extract `<title>` metadata, semantic headings (`h1`–`h6`), paragraphs, inline formatting (`strong`/`b`, `em`/`i`, `u`, `s`, `code`, `a`), lists (`ul`/`ol`), `<table>` structures, `<pre><code>`, and base64/embedded images into `DocumentIR`.
   - Writer: Emit a standalone, semantic HTML5 document with proper escaping, embedded images as data URIs (when present), and a clean minimal print-friendly CSS stylesheet.
-- [ ] **`RTF` Reader & Writer:**
+- [x] **`RTF` Reader & Writer:**
   - Reader: Pure-Rust RTF lexer/parser handling control groups `{...}`, font/encoding tables, Unicode escapes (`\uN?`) and hex escapes (`\'hh`), paragraphs (`\par`), bold/italic/underline, headings/font sizes, and basic `\trowd`/`\cell` tables into `DocumentIR`.
   - Writer: Emit standards-compliant RTF 1.9 (`{\rtf1\ansi\ansicpg1252\uc1 ...}`) with proper Unicode `\uN?` escaping so non-ASCII/CJK/accented text opens flawlessly in Word, WordPad, TextEdit, and LibreOffice.
-- [ ] **`TEX` (LaTeX) Reader & Writer:**
+- [x] **`TEX` (LaTeX) Reader & Writer:**
   - Reader: Structural LaTeX parser extracting document title/author metadata, sectioning commands (`\chapter`, `\section`..`\paragraph`), inline commands (`\textbf`, `\textit`, `\underline`, `\texttt`, `\href`), `itemize`/`enumerate` lists, `verbatim`/`lstlisting` code blocks, `tabular` tables, and inline/display math (`$...$`, `\[...\]`, `equation`) into `DocumentIR`.
   - Writer: Emit clean, well-structured compilable LaTeX (`\documentclass{article}` with `utf8`, `amsmath`, `hyperref`, `booktabs`/`longtable`, and proper special-character escaping for `%`, `$`, `&`, `_`, `#`, `{`, `}`, `~`, `^`, `\`).
-- [ ] **Register All 5 Formats in `ConverterRegistry`:**
+- [x] **Register All 5 Formats in `ConverterRegistry`:**
   - Enable all `5 × 4 = 20` pairwise conversions among `TXT`, `MD`, `HTML`, `RTF`, and `TEX`.
 
 ### Verification & Exit Criteria
