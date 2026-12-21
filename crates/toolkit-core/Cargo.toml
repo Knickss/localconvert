@@ -10,9 +10,17 @@ base64 = "0.23"
 cfb = "0.14"
 encoding_rs = "0.8"
 html5ever = "0.40"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+lopdf = { version = "0.48", default-features = false }
+mitex = "0.2.4"
+notosans = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
 serde = { version = "1.0", features = ["derive"] }
 snap = "1.1"
 thiserror = "2.0"
+typst = "=0.15.1"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

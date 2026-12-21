@@ -25,7 +25,7 @@
 | **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[x] Completed` |
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[x] Completed` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[x] Completed` |
-| **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[ ] Pending` |
+| **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[x] Completed` |
 | **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[ ] Pending` |
 | **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[ ] Pending` |
 
@@ -188,15 +188,15 @@ Implement two-way OpenXML (`DOCX`) and OpenDocument (`ODT`) readers/writers plus
 Deliver high-quality, 100% offline PDF generation and PDF-to-editable-document reconstruction in `crates/toolkit-core` without relying on Windows-only fonts or external CLI installations.
 
 ### Implementation Tasks
-- [ ] **Cross-Platform `FontProvider` & Bundled Fallback Fonts:**
+- [x] **Cross-Platform `FontProvider` & Bundled Fallback Fonts:**
   - Embed a compact, permissively licensed (SIL OFL / Apache-2.0) metric-compatible font set (Sans, Serif, Monospace, and Math—e.g., Liberation / Typst default New Computer Modern Math subset) so `* → PDF` and `TEX → PDF` work identically offline on Windows and Android without requiring `C:\Windows\Fonts`.
   - Add optional non-fatal system font discovery on desktop for extended CJK/regional Unicode scripts.
-- [ ] **`* → PDF` Writer (Pure-Rust `typst` + `typst-pdf`):**
+- [x] **`* → PDF` Writer (Pure-Rust `typst` + `typst-pdf`):**
   - Implement an in-memory Typst `World` backed by `FontProvider` and virtual staging assets (for embedded images from `DocumentIR`).
   - Translate `DocumentIR` blocks (headings, styled runs, hyperlinks, nested lists, multi-column tables, code blocks, math equations—using `mitex` or native LaTeX-math-to-Typst translation for `TEX` math, page breaks, and images) into clean Typst markup/content and compile directly to PDF bytes via `typst-pdf`.
   - Support configurable PDF options (`PageSize`: `A4` / `Letter`, margins).
   - Wire the **`PAGES → PDF` Fast Path**: if a `.pages` archive contains an embedded `QuickLook/Preview.pdf`, extract it directly (falling back to `DocumentIR → Typst PDF` when absent).
-- [ ] **`PDF → DocumentIR` Reader (`PDF → DOCX / ODT / RTF / HTML / MD / TXT / TEX`):**
+- [x] **`PDF → DocumentIR` Reader (`PDF → DOCX / ODT / RTF / HTML / MD / TXT / TEX`):**
   - Implement pure-Rust PDF parsing (`lopdf` / PDF content-stream interpreter with ToUnicode CMap & standard encoding decoding):
     - Extract positioned text spans `(x, y, width, font_size, is_bold, is_italic, text)` per page.
     - Reconstruct reading order, join soft-wrapped lines into paragraphs while preserving true paragraph/section breaks, infer heading levels (`H1`–`H3`) from relative font-size clusters, detect bulleted/numbered list prefixes, reconstruct aligned tabular rows/columns into `Block::Table`, and extract embedded JPEG/PNG XObject images.

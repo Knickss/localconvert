@@ -1,0 +1,11 @@
+[package]
+name = "psm"
+version = "0.1.32"
+edition = "2021"
+rust-version = "1.88.0"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust no_std fallback shim for psm (avoids cc/assembler build requirements)"
+
+[lib]
+name = "psm"
+path = "src/lib.rs"

@@ -16,6 +16,7 @@ pub mod html;
 pub mod md;
 pub mod odt;
 pub mod pages;
+pub mod pdf;
 pub mod rtf;
 pub mod tex;
 mod text_util;
@@ -133,7 +134,14 @@ impl ConverterRegistry {
         let mut registry = Self::new();
         registry.register_text_markup_engines();
         registry.register_office_and_rescue_engines();
+        registry.register_pdf_engines();
         registry
+    }
+
+    pub fn register_pdf_engines(&mut self) {
+        self.register_reader(Arc::new(pdf::PdfReader));
+        let _ = self.register_writer(Arc::new(pdf::PdfWriter::default()));
+        self.register_direct_engine(Arc::new(pdf::PagesToPdfEngine::default()));
     }
 
     pub fn register_office_and_rescue_engines(&mut self) {
