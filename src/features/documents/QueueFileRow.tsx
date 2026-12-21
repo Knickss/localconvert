@@ -14,6 +14,7 @@ import { Select, type SelectOption } from "@/components/ui/select";
 import {
   formatFileSize,
   getFormatById,
+  getPathBasename,
   getSupportedTargetFormats,
 } from "@/lib/formats/helpers";
 import type { CapabilityMatrix, DocFormat } from "@/lib/types/conversion";
@@ -54,7 +55,23 @@ export function QueueFileRow({
   }, [matrix, item.sourceFormat]);
 
   const isRescueInput = item.sourceRole === "input_only";
-  const revealPath = item.outputPath ?? item.sourcePath;
+  const isCanceling =
+    item.status === "converting" && item.stage === "Canceling…";
+  const canRevealOutput =
+    item.status === "completed" &&
+    item.outputPath !== null &&
+    item.isNativeHandle;
+
+  const completedSummary = useMemo(() => {
+    if (!item.outputPath) {
+      return item.stage;
+    }
+    const outputName = getPathBasename(item.outputPath);
+    if (item.outputSizeBytes !== null) {
+      return `Saved ${outputName} · ${formatFileSize(item.outputSizeBytes)}`;
+    }
+    return `Saved ${outputName}`;
+  }, [item.outputPath, item.outputSizeBytes, item.stage]);
 
   return (
     <div className="flex flex-col gap-3 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
@@ -97,16 +114,21 @@ export function QueueFileRow({
               ariaLabel={`Conversion progress for ${item.name}`}
             />
             <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>{item.stage}</span>
-              <span className="font-mono">{Math.round(item.progress)}%</span>
+              <span className="truncate">{item.stage}</span>
+              <span className="shrink-0 font-mono">
+                {Math.round(item.progress)}%
+              </span>
             </div>
           </div>
         )}
 
         {item.status === "completed" && (
-          <p className="flex items-center gap-1.5 text-xs text-primary">
+          <p
+            title={item.outputPath ?? undefined}
+            className="flex min-w-0 items-center gap-1.5 text-xs text-primary"
+          >
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{item.stage}</span>
+            <span className="truncate">{completedSummary}</span>
           </p>
         )}
 
@@ -115,9 +137,17 @@ export function QueueFileRow({
         )}
 
         {item.status === "error" && (
-          <p className="flex items-center gap-1.5 text-xs text-destructive">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{item.errorMessage ?? "Unable to convert file."}</span>
+          <p
+            role="alert"
+            className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive"
+          >
+            <AlertCircle
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              aria-hidden="true"
+            />
+            <span className="break-words">
+              {item.errorMessage ?? "Unable to convert file."}
+            </span>
           </p>
         )}
       </div>
@@ -147,10 +177,11 @@ export function QueueFileRow({
               type="button"
               variant="outline"
               size="sm"
+              disabled={isCanceling}
               onClick={() => onCancel(item.id)}
               className="min-h-11 sm:min-h-9"
             >
-              Cancel
+              {isCanceling ? "Canceling…" : "Cancel"}
             </Button>
           )}
 
@@ -159,13 +190,17 @@ export function QueueFileRow({
               type="button"
               variant="outline"
               size="sm"
-              disabled={!item.isNativeHandle}
+              disabled={!canRevealOutput}
               title={
-                item.isNativeHandle
-                  ? "Reveal file in folder (shows source file in Phase 2 preview)"
+                canRevealOutput
+                  ? "Show converted file in folder"
                   : "Available in the desktop app"
               }
-              onClick={() => onReveal(revealPath)}
+              onClick={() => {
+                if (item.outputPath) {
+                  onReveal(item.outputPath);
+                }
+              }}
               className="min-h-11 gap-1.5 sm:min-h-9"
             >
               <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />

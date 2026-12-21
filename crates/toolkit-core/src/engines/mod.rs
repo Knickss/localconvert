@@ -221,6 +221,21 @@ impl ConverterRegistry {
         output: &mut dyn Write,
         ctx: &ConversionContext<'_>,
     ) -> ToolkitResult<()> {
+        self.convert_with_progress(source, target, input, output, ctx, |_, _| {})
+    }
+
+    pub fn convert_with_progress<F>(
+        &self,
+        source: DocFormat,
+        target: DocFormat,
+        input: &mut dyn ReadSeek,
+        output: &mut dyn Write,
+        ctx: &ConversionContext<'_>,
+        mut on_progress: F,
+    ) -> ToolkitResult<()>
+    where
+        F: FnMut(u8, &str),
+    {
         if source == target || !target.is_output_supported() {
             return Err(ToolkitError::UnsupportedConversion {
                 source_format: source,
@@ -235,7 +250,12 @@ impl ConverterRegistry {
             .iter()
             .find(|engine| engine.supports(source, target))
         {
-            return engine.convert(source, target, input, output, ctx);
+            let stage = format!("Converting {} to {}…", source.code(), target.code());
+            on_progress(25, &stage);
+            engine.convert(source, target, input, output, ctx)?;
+            ctx.cancel.check()?;
+            on_progress(85, "Finalizing output…");
+            return Ok(());
         }
 
         let reader = self
@@ -247,9 +267,21 @@ impl ConverterRegistry {
             .get(&target)
             .ok_or(ToolkitError::MissingWriter(target))?;
 
+        let read_stage = format!("Reading {} document…", source.code());
+        on_progress(20, &read_stage);
         let doc = reader.read(input, ctx)?;
         ctx.cancel.check()?;
-        writer.write(&doc, output, ctx)
+
+        let write_stage = if target == DocFormat::Pdf {
+            "Typesetting PDF…".to_string()
+        } else {
+            format!("Writing {} document…", target.code())
+        };
+        on_progress(60, &write_stage);
+        writer.write(&doc, output, ctx)?;
+        ctx.cancel.check()?;
+        on_progress(85, "Finalizing output…");
+        Ok(())
     }
 }
 

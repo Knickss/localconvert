@@ -6,11 +6,20 @@ import {
   inferFormatFromFilename,
   isPairSupported,
 } from "@/lib/formats/helpers";
+import type { MatrixRuntime } from "@/lib/ipc/capabilities";
+import {
+  cancelAllJobs,
+  cancelJob,
+  startBatchConversion as startBatchConversionIpc,
+} from "@/lib/ipc/conversion";
 import type { PickedFileDescriptor } from "@/lib/platform/bridge";
 import type {
+  BatchConversionRequest,
   CapabilityMatrix,
   DocFormat,
   FormatRole,
+  JobErrorCode,
+  JobProgressEvent,
 } from "@/lib/types/conversion";
 
 export type QueueItemStatus =
@@ -22,6 +31,7 @@ export type QueueItemStatus =
 
 export interface QueuedDocumentItem {
   id: string;
+  activeJobId: string | null;
   sourcePath: string;
   name: string;
   sizeBytes: number | null;
@@ -34,18 +44,16 @@ export interface QueuedDocumentItem {
   progress: number;
   stage: string;
   outputPath: string | null;
+  outputSizeBytes: number | null;
+  errorCode: JobErrorCode | null;
   errorMessage: string | null;
 }
 
-const PREVIEW_TICK_MS = 140;
-const PREVIEW_STEP_MIN = 18;
-const PREVIEW_STEP_MAX = 26;
-
-function createItemId(): string {
+function createId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+    return `${prefix}-${crypto.randomUUID()}`;
   }
-  return `doc-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 function resolveDefaultTarget(
@@ -66,45 +74,122 @@ function resolveDefaultTarget(
   return supported[0]?.id ?? null;
 }
 
-function getPreviewStage(progress: number): string {
-  if (progress < 35) {
-    return "Inspecting document…";
+function formatSkippedList(names: string[]): string {
+  if (names.length <= 3) {
+    return names.join(", ");
   }
-  if (progress < 75) {
-    return "Simulating conversion…";
-  }
-  return "Finalizing preview…";
+  return `${names.slice(0, 3).join(", ")} and ${names.length - 3} more`;
 }
 
-export function useDocumentQueue(matrix: CapabilityMatrix) {
+export function useDocumentQueue(
+  matrix: CapabilityMatrix,
+  runtime: MatrixRuntime,
+) {
   const [items, setItems] = useState<QueuedDocumentItem[]>([]);
   const [outputDirectory, setOutputDirectory] = useState<string | null>(null);
   const [droppedWarning, setDroppedWarning] = useState<string | null>(null);
-  const timersRef = useRef<Map<string, number>>(new Map());
+
   const itemsRef = useRef<QueuedDocumentItem[]>(items);
+  const jobToItemRef = useRef<Map<string, string>>(new Map());
+  const mountedRef = useRef(true);
 
   itemsRef.current = items;
 
-  const stopTimer = useCallback((id: string) => {
-    const timerId = timersRef.current.get(id);
-    if (timerId !== undefined) {
-      window.clearInterval(timerId);
-      timersRef.current.delete(id);
-    }
-  }, []);
-
-  const stopAllTimers = useCallback(() => {
-    timersRef.current.forEach((timerId) => {
-      window.clearInterval(timerId);
-    });
-    timersRef.current.clear();
-  }, []);
-
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      stopAllTimers();
+      mountedRef.current = false;
+      if (runtime === "tauri" && jobToItemRef.current.size > 0) {
+        jobToItemRef.current.clear();
+        void cancelAllJobs().catch(() => {
+          // App may already be tearing down.
+        });
+      }
     };
-  }, [stopAllTimers]);
+  }, [runtime]);
+
+  const handleProgressEvent = useCallback((event: JobProgressEvent) => {
+    if (!mountedRef.current) {
+      return;
+    }
+
+    const itemId = jobToItemRef.current.get(event.jobId);
+    if (!itemId) {
+      return;
+    }
+
+    if (
+      event.kind === "completed" ||
+      event.kind === "failed" ||
+      event.kind === "canceled"
+    ) {
+      jobToItemRef.current.delete(event.jobId);
+    }
+
+    setItems((current) =>
+      current.map((item) => {
+        if (item.id !== itemId || item.activeJobId !== event.jobId) {
+          return item;
+        }
+
+        switch (event.kind) {
+          case "queued":
+            return {
+              ...item,
+              status: "converting",
+              progress: Math.max(item.progress, 2),
+              stage: "Queued…",
+              errorCode: null,
+              errorMessage: null,
+            };
+          case "running":
+            return {
+              ...item,
+              status: "converting",
+              progress: Math.min(99, Math.max(item.progress, event.percent)),
+              stage:
+                item.stage === "Canceling…" ? item.stage : event.stage,
+            };
+          case "completed":
+            return {
+              ...item,
+              activeJobId: null,
+              status: "completed",
+              progress: 100,
+              stage: "Completed",
+              outputPath: event.outputPath,
+              outputSizeBytes: event.outputSize,
+              errorCode: null,
+              errorMessage: null,
+            };
+          case "failed":
+            return {
+              ...item,
+              activeJobId: null,
+              status: "error",
+              progress: 0,
+              stage: "Failed",
+              outputPath: null,
+              outputSizeBytes: null,
+              errorCode: event.errorCode,
+              errorMessage: event.message,
+            };
+          case "canceled":
+            return {
+              ...item,
+              activeJobId: null,
+              status: "canceled",
+              progress: 0,
+              stage: "Canceled",
+              outputPath: null,
+              outputSizeBytes: null,
+              errorCode: null,
+              errorMessage: null,
+            };
+        }
+      }),
+    );
+  }, []);
 
   const enqueueFiles = useCallback(
     (files: PickedFileDescriptor[]) => {
@@ -113,6 +198,7 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
       }
 
       const skippedNames: string[] = [];
+      const skippedFolders: string[] = [];
       const activePaths = new Set(
         itemsRef.current
           .filter((item) => item.status !== "completed")
@@ -121,36 +207,49 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
       const nextItems: QueuedDocumentItem[] = [];
 
       for (const file of files) {
-        const inferred = inferFormatFromFilename(matrix, file.name);
-        if (!inferred) {
+        if (file.isDirectory) {
+          skippedFolders.push(file.name);
+          continue;
+        }
+
+        const detected =
+          file.detectedFormat !== undefined
+            ? file.detectedFormat
+            : inferFormatFromFilename(matrix, file.name);
+        if (!detected) {
           skippedNames.push(file.name);
           continue;
         }
-        const targetFormat = resolveDefaultTarget(matrix, inferred);
-        const sourceInfo = getFormatById(matrix, inferred);
+
+        const targetFormat = resolveDefaultTarget(matrix, detected);
+        const sourceInfo = getFormatById(matrix, detected);
         if (!targetFormat || !sourceInfo) {
           skippedNames.push(file.name);
           continue;
         }
+
         if (activePaths.has(file.path)) {
           continue;
         }
         activePaths.add(file.path);
 
         nextItems.push({
-          id: createItemId(),
+          id: createId("doc"),
+          activeJobId: null,
           sourcePath: file.path,
           name: file.name,
           sizeBytes: file.sizeBytes,
           parentDir: file.parentDir,
           isNativeHandle: file.isNativeHandle,
-          sourceFormat: inferred,
+          sourceFormat: detected,
           sourceRole: sourceInfo.role,
           targetFormat,
           status: "queued",
           progress: 0,
           stage: "Ready",
           outputPath: null,
+          outputSizeBytes: null,
+          errorCode: null,
           errorMessage: null,
         });
       }
@@ -159,15 +258,18 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
         setItems((current) => [...current, ...nextItems]);
       }
 
-      if (skippedNames.length > 0) {
-        const previewList =
-          skippedNames.length <= 3
-            ? skippedNames.join(", ")
-            : `${skippedNames.slice(0, 3).join(", ")} and ${skippedNames.length - 3} more`;
-        setDroppedWarning(`Skipped unsupported file(s): ${previewList}.`);
-      } else {
-        setDroppedWarning(null);
+      const warnings: string[] = [];
+      if (skippedFolders.length > 0) {
+        warnings.push(
+          `Skipped folder(s): ${formatSkippedList(skippedFolders)}.`,
+        );
       }
+      if (skippedNames.length > 0) {
+        warnings.push(
+          `Skipped unsupported file(s): ${formatSkippedList(skippedNames)}.`,
+        );
+      }
+      setDroppedWarning(warnings.length > 0 ? warnings.join(" ") : null);
     },
     [matrix],
   );
@@ -187,11 +289,14 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
           }
           return {
             ...item,
+            activeJobId: null,
             targetFormat: target,
             status: "queued",
             progress: 0,
             stage: "Ready",
             outputPath: null,
+            outputSizeBytes: null,
+            errorCode: null,
             errorMessage: null,
           };
         }),
@@ -202,59 +307,87 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
 
   const removeItem = useCallback(
     (id: string) => {
-      stopTimer(id);
+      const target = itemsRef.current.find((item) => item.id === id);
+      if (target?.activeJobId) {
+        const jobId = target.activeJobId;
+        jobToItemRef.current.delete(jobId);
+        if (runtime === "tauri") {
+          void cancelJob(jobId).catch(() => {
+            // Job may have already finished.
+          });
+        }
+      }
       setItems((current) => current.filter((item) => item.id !== id));
     },
-    [stopTimer],
+    [runtime],
   );
 
   const clearQueue = useCallback(() => {
-    stopAllTimers();
+    const hadActive = jobToItemRef.current.size > 0;
+    jobToItemRef.current.clear();
+    if (runtime === "tauri" && hadActive) {
+      void cancelAllJobs().catch(() => {
+        // Ignore cleanup failure when no jobs remain.
+      });
+    }
     setItems([]);
     setDroppedWarning(null);
-  }, [stopAllTimers]);
+  }, [runtime]);
 
   const cancelItem = useCallback(
     (id: string) => {
-      stopTimer(id);
+      const target = itemsRef.current.find((item) => item.id === id);
+      if (!target || target.status !== "converting" || !target.activeJobId) {
+        return;
+      }
+
+      const jobId = target.activeJobId;
       setItems((current) =>
         current.map((item) => {
-          if (item.id !== id || item.status !== "converting") {
+          if (item.id !== id || item.activeJobId !== jobId) {
             return item;
           }
           return {
             ...item,
-            status: "canceled",
-            stage: "Canceled",
+            stage: "Canceling…",
           };
         }),
       );
+
+      if (runtime === "tauri") {
+        void cancelJob(jobId).catch(() => {
+          // If cancel IPC fails, let terminal event settle the row.
+        });
+      }
     },
-    [stopTimer],
+    [runtime],
   );
 
   const cancelAll = useCallback(() => {
-    const activeIds = Array.from(timersRef.current.keys());
-    if (activeIds.length === 0) {
+    if (jobToItemRef.current.size === 0) {
       return;
     }
-    const canceledSet = new Set(activeIds);
-    stopAllTimers();
+
+    const activeIds = new Set(jobToItemRef.current.keys());
     setItems((current) =>
       current.map((item) => {
-        if (!canceledSet.has(item.id) || item.status !== "converting") {
+        if (!item.activeJobId || !activeIds.has(item.activeJobId)) {
           return item;
         }
         return {
           ...item,
-          status: "canceled",
-          stage: "Canceled",
+          stage: "Canceling…",
         };
       }),
     );
-  }, [stopAllTimers]);
 
-  // Phase 2 preview runner — replaced with live Rust JobScheduler IPC in Phase 6.
+    if (runtime === "tauri") {
+      void cancelAllJobs().catch(() => {
+        // Let terminal events settle active rows.
+      });
+    }
+  }, [runtime]);
+
   const startBatchConversion = useCallback(() => {
     const toStart = itemsRef.current.filter(
       (item) =>
@@ -266,70 +399,93 @@ export function useDocumentQueue(matrix: CapabilityMatrix) {
       return;
     }
 
-    const startIds = new Set(toStart.map((item) => item.id));
+    if (runtime !== "tauri") {
+      setDroppedWarning(
+        "Offline conversion runs in the LocalConvert desktop app.",
+      );
+      return;
+    }
+
+    const nativeItems = toStart.filter((item) => item.isNativeHandle);
+    if (nativeItems.length === 0) {
+      setDroppedWarning(
+        "Selected files do not have native local paths for conversion.",
+      );
+      return;
+    }
+
+    const jobAssignments = new Map<string, string>();
+    const requests: BatchConversionRequest[] = nativeItems.map((item) => {
+      const jobId = createId("job");
+      jobAssignments.set(item.id, jobId);
+      jobToItemRef.current.set(jobId, item.id);
+      return {
+        jobId,
+        sourcePath: item.sourcePath,
+        sourceFormat: item.sourceFormat,
+        targetFormat: item.targetFormat,
+        outputDir: outputDirectory,
+      };
+    });
+
+    setDroppedWarning(null);
     setItems((current) =>
       current.map((item) => {
-        if (!startIds.has(item.id)) {
+        const jobId = jobAssignments.get(item.id);
+        if (!jobId) {
           return item;
         }
         return {
           ...item,
+          activeJobId: jobId,
           status: "converting",
-          progress: 8,
-          stage: getPreviewStage(8),
+          progress: 0,
+          stage: "Queued…",
           outputPath: null,
+          outputSizeBytes: null,
+          errorCode: null,
           errorMessage: null,
         };
       }),
     );
 
-    toStart.forEach((item, index) => {
-      stopTimer(item.id);
-      let currentProgress = 8;
-      const step =
-        PREVIEW_STEP_MIN +
-        ((index * 5) % Math.max(1, PREVIEW_STEP_MAX - PREVIEW_STEP_MIN + 1));
+    void startBatchConversionIpc(requests, handleProgressEvent).catch(
+      (err: unknown) => {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Unable to start batch conversion.";
 
-      const timerId = window.setInterval(() => {
-        currentProgress = Math.min(100, currentProgress + step);
-        if (currentProgress >= 100) {
-          stopTimer(item.id);
-          setItems((current) =>
-            current.map((entry) => {
-              if (entry.id !== item.id || entry.status !== "converting") {
-                return entry;
-              }
-              return {
-                ...entry,
-                status: "completed",
-                progress: 100,
-                stage: "Preview ready (engine wired in Phase 6)",
-                outputPath: null,
-                errorMessage: null,
-              };
-            }),
-          );
+        const failedJobIds = new Set(jobAssignments.values());
+        failedJobIds.forEach((jobId) => {
+          jobToItemRef.current.delete(jobId);
+        });
+
+        if (!mountedRef.current) {
           return;
         }
 
-        const nextProgress = currentProgress;
         setItems((current) =>
-          current.map((entry) => {
-            if (entry.id !== item.id || entry.status !== "converting") {
-              return entry;
+          current.map((item) => {
+            if (!item.activeJobId || !failedJobIds.has(item.activeJobId)) {
+              return item;
             }
             return {
-              ...entry,
-              progress: nextProgress,
-              stage: getPreviewStage(nextProgress),
+              ...item,
+              activeJobId: null,
+              status: "error",
+              progress: 0,
+              stage: "Failed",
+              outputPath: null,
+              outputSizeBytes: null,
+              errorCode: "internal_error",
+              errorMessage: message,
             };
           }),
         );
-      }, PREVIEW_TICK_MS);
-
-      timersRef.current.set(item.id, timerId);
-    });
-  }, [stopTimer]);
+      },
+    );
+  }, [handleProgressEvent, outputDirectory, runtime]);
 
   const dismissWarning = useCallback(() => {
     setDroppedWarning(null);

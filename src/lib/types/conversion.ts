@@ -47,3 +47,58 @@ export interface CapabilityMatrix {
   formats: FormatInfo[];
   pairs: ConversionPair[];
 }
+
+export type PageSize = "a4" | "letter";
+
+export interface ConversionOptions {
+  pageSize: PageSize;
+  marginPt: number;
+}
+
+export interface FileInspection {
+  path: string;
+  name: string;
+  parentDir: string | null;
+  sizeBytes: number | null;
+  detectedFormat: DocFormat | null;
+  sourceRole: FormatRole | null;
+  defaultTarget: DocFormat | null;
+  supported: boolean;
+  isDirectory: boolean;
+  error: string | null;
+}
+
+export interface BatchConversionRequest {
+  jobId: string;
+  sourcePath: string;
+  sourceFormat?: DocFormat | null;
+  targetFormat: DocFormat;
+  outputDir?: string | null;
+  options?: ConversionOptions;
+}
+
+export type JobErrorCode =
+  | "encrypted_pdf"
+  | "scanned_pdf_no_text_layer"
+  | "unsupported_format"
+  | "unsupported_conversion"
+  | "malformed_document"
+  | "io_error"
+  | "internal_error";
+
+export type JobProgressEvent =
+  | { kind: "queued"; jobId: string }
+  | { kind: "running"; jobId: string; percent: number; stage: string }
+  | {
+      kind: "completed";
+      jobId: string;
+      outputPath: string;
+      outputSize: number;
+    }
+  | {
+      kind: "failed";
+      jobId: string;
+      message: string;
+      errorCode: JobErrorCode;
+    }
+  | { kind: "canceled"; jobId: string };

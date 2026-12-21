@@ -26,7 +26,7 @@
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[x] Completed` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[x] Completed` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[x] Completed` |
-| **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[ ] Pending` |
+| **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[x] Completed` |
 | **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[ ] Pending` |
 
 ---
@@ -217,16 +217,16 @@ Deliver high-quality, 100% offline PDF generation and PDF-to-editable-document r
 Connect the full `toolkit-core` document conversion engine to the React UI with multi-core parallel batch execution, live progress streaming, instant cancellation, and non-destructive output file safety.
 
 ### Implementation Tasks
-- [ ] **Platform-Aware `JobScheduler` (`crates/toolkit-core/src/jobs`):**
+- [x] **Platform-Aware `JobScheduler` (`crates/toolkit-core/src/jobs`):**
   - Implement multi-core parallel job execution bounded by `PlatformResourceProfile` (`max(1, logical_cpus - 1)` workers on Windows desktop; `1–2` workers profile ready for Android).
   - Support cooperative `CancellationToken` checks before/during parsing, typesetting, and writing so canceling a job aborts work promptly and purges its `TempJobDir`.
   - **Non-Destructive Output File Safety:** Never overwrite the user's input file. Default output saves alongside the source file (or inside the user-selected output folder) and automatically disambiguates filename collisions (`contract.pdf` → `contract (1).pdf`). Write output atomically via temp file + rename so canceled/failed jobs never leave half-written corrupt output files in the user's folder.
-- [ ] **Zero-Byte Tauri v2 IPC Commands (`src-tauri`):**
+- [x] **Zero-Byte Tauri v2 IPC Commands (`src-tauri`):**
   - `inspect_files(paths)`: Validates selected/dropped files, detects true format via `toolkit-core`, checks file size, and returns lightweight metadata descriptors.
   - `start_batch_conversion(requests, on_progress: Channel<JobProgressEvent>)`: Enqueues batch jobs and streams `Queued`, `Running { percent, stage }`, `Completed { output_path, output_size }`, `Failed { message }`, and `Canceled` events to the frontend with zero file bytes crossing IPC.
   - `cancel_job(job_id)` / `cancel_all_jobs()`.
   - `reveal_in_folder(path)`: Opens Windows File Explorer highlighting the converted file.
-- [ ] **End-to-End Frontend Queue Integration & UX Polish:**
+- [x] **End-to-End Frontend Queue Integration & UX Polish:**
   - Replace any Phase 2 mock conversion actions with live `inspect_files`, `start_batch_conversion`, `cancel_job`, and `reveal_in_folder` calls.
   - Wire Tauri window drag-and-drop (`onDragDropEvent`) so dragging multiple mixed documents (`.pdf`, `.docx`, `.md`, `.pages`, `.tex`, etc.) anywhere onto the dropzone queues them immediately with smart default target formats (e.g., `PDF` defaults to `DOCX`; all non-PDF formats default to `PDF`).
   - Surface clear, human-friendly inline error messages per file (e.g., scanned PDF notice, password-protected file notice) without failing the rest of a multi-file batch.

@@ -1,9 +1,9 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { stat } from "@tauri-apps/plugin-fs";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { getPathBasename, getPathParentDir } from "@/lib/formats/helpers";
+import { inspectFiles, revealInFolder } from "@/lib/ipc/conversion";
+import type { DocFormat, FileInspection } from "@/lib/types/conversion";
 
 export interface PickedFileDescriptor {
   path: string;
@@ -11,6 +11,9 @@ export interface PickedFileDescriptor {
   sizeBytes: number | null;
   parentDir: string | null;
   isNativeHandle: boolean;
+  detectedFormat?: DocFormat | null;
+  isDirectory?: boolean;
+  inspectionError?: string | null;
 }
 
 export type FileDropEvent =
@@ -32,31 +35,48 @@ export interface PlatformBridge {
   revealOutputFile: (path: string) => Promise<boolean>;
 }
 
-async function buildNativeDescriptor(
-  filePath: string,
-  skipDirectories: boolean,
-): Promise<PickedFileDescriptor | null> {
-  let sizeBytes: number | null = null;
-  try {
-    const info = await stat(filePath);
-    if (skipDirectories && info.isDirectory) {
-      return null;
-    }
-    sizeBytes = typeof info.size === "number" ? info.size : null;
-  } catch {
-    sizeBytes = null;
-  }
-
+function descriptorFromInspection(
+  entry: FileInspection,
+): PickedFileDescriptor {
   return {
-    path: filePath,
-    name: getPathBasename(filePath),
-    sizeBytes,
-    parentDir: getPathParentDir(filePath),
+    path: entry.path,
+    name: entry.name || getPathBasename(entry.path),
+    sizeBytes: entry.sizeBytes,
+    parentDir: entry.parentDir ?? getPathParentDir(entry.path),
     isNativeHandle: true,
+    detectedFormat: entry.detectedFormat,
+    isDirectory: entry.isDirectory,
+    inspectionError: entry.error,
   };
 }
 
-function buildBrowserDescriptors(fileList: FileList | null): PickedFileDescriptor[] {
+async function buildNativeDescriptors(
+  paths: string[],
+): Promise<PickedFileDescriptor[]> {
+  if (paths.length === 0) {
+    return [];
+  }
+
+  try {
+    const inspected = await inspectFiles(paths);
+    return inspected.map(descriptorFromInspection);
+  } catch {
+    return paths.map((filePath) => ({
+      path: filePath,
+      name: getPathBasename(filePath),
+      sizeBytes: null,
+      parentDir: getPathParentDir(filePath),
+      isNativeHandle: true,
+      detectedFormat: undefined,
+      isDirectory: false,
+      inspectionError: null,
+    }));
+  }
+}
+
+function buildBrowserDescriptors(
+  fileList: FileList | null,
+): PickedFileDescriptor[] {
   if (!fileList || fileList.length === 0) {
     return [];
   }
@@ -213,12 +233,7 @@ export async function pickDocumentFiles(
   }
 
   const paths = Array.isArray(selection) ? selection : [selection];
-  const descriptors = await Promise.all(
-    paths.map((filePath) => buildNativeDescriptor(filePath, false)),
-  );
-  return descriptors.filter(
-    (entry): entry is PickedFileDescriptor => entry !== null,
-  );
+  return buildNativeDescriptors(paths);
 }
 
 export async function pickOutputDirectory(
@@ -256,12 +271,7 @@ export async function subscribeFileDrop(
       return;
     }
     if (payload.type === "drop") {
-      void Promise.all(
-        payload.paths.map((filePath) => buildNativeDescriptor(filePath, true)),
-      ).then((descriptors) => {
-        const files = descriptors.filter(
-          (entry): entry is PickedFileDescriptor => entry !== null,
-        );
+      void buildNativeDescriptors(payload.paths).then((files) => {
         handler({ type: "drop", files });
       });
     }
@@ -276,7 +286,7 @@ export async function revealOutputFile(path: string): Promise<boolean> {
   }
 
   try {
-    await revealItemInDir(path);
+    await revealInFolder(path);
     return true;
   } catch {
     return false;

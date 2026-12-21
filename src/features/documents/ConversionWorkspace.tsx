@@ -43,7 +43,7 @@ export function ConversionWorkspace({
     cancelItem,
     cancelAll,
     dismissWarning,
-  } = useDocumentQueue(matrix);
+  } = useDocumentQueue(matrix, runtime);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -136,7 +136,6 @@ export function ConversionWorkspace({
   );
   const rescueCount = matrix.formats.length - coreCount;
 
-  const hasPreviewCompleted = completedCount > 0;
   const noticeMessage = actionError ?? droppedWarning;
 
   return (
@@ -273,8 +272,8 @@ export function ConversionWorkspace({
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-2">
-                {isConverting ? (
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {isConverting && (
                   <Button
                     type="button"
                     variant="outline"
@@ -283,7 +282,8 @@ export function ConversionWorkspace({
                   >
                     Cancel all
                   </Button>
-                ) : (
+                )}
+                {(!isConverting || convertibleCount > 0) && (
                   <Button
                     type="button"
                     disabled={convertibleCount === 0}
@@ -326,13 +326,6 @@ export function ConversionWorkspace({
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
         </div>
-      )}
-
-      {hasPreviewCompleted && (
-        <p className="text-xs text-muted-foreground">
-          Preview mode: conversion engine is wired in Phase 6; no files were
-          written or modified.
-        </p>
       )}
     </section>
   );

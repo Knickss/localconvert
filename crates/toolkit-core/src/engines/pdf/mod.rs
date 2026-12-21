@@ -1,5 +1,5 @@
 use std::io::{SeekFrom, Write};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::engines::pages::{self, PagesReader};
 use crate::engines::{
@@ -18,22 +18,38 @@ mod writer;
 pub use reader::PdfReader;
 pub use writer::render_document_to_pdf_bytes;
 
+enum FontSource {
+    Explicit(Arc<dyn FontProvider>),
+    LazyGlobal(OnceLock<DefaultFontProvider>),
+}
+
+impl FontSource {
+    fn as_provider(&self) -> &dyn FontProvider {
+        match self {
+            FontSource::Explicit(provider) => provider.as_ref(),
+            FontSource::LazyGlobal(cell) => cell.get_or_init(DefaultFontProvider::global),
+        }
+    }
+}
+
 /// Writes any [`DocumentIR`] to PDF via in-process pure-Rust Typst typesetting
 /// and bundled offline fallback fonts.
 pub struct PdfWriter {
-    font_provider: Arc<dyn FontProvider>,
+    font_source: FontSource,
 }
 
 impl PdfWriter {
     pub fn with_font_provider(font_provider: Arc<dyn FontProvider>) -> Self {
-        Self { font_provider }
+        Self {
+            font_source: FontSource::Explicit(font_provider),
+        }
     }
 }
 
 impl Default for PdfWriter {
     fn default() -> Self {
         Self {
-            font_provider: Arc::new(DefaultFontProvider::global()),
+            font_source: FontSource::LazyGlobal(OnceLock::new()),
         }
     }
 }
@@ -49,7 +65,7 @@ impl DocumentWriter for PdfWriter {
         output: &mut dyn Write,
         ctx: &ConversionContext<'_>,
     ) -> ToolkitResult<()> {
-        let bytes = render_document_to_pdf_bytes(doc, self.font_provider.as_ref(), ctx)?;
+        let bytes = render_document_to_pdf_bytes(doc, self.font_source.as_provider(), ctx)?;
         ctx.cancel.check()?;
         output.write_all(&bytes)?;
         Ok(())
