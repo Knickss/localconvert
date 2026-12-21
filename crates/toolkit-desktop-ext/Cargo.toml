@@ -1,0 +1,9 @@
+[package]
+name = "toolkit-desktop-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional desktop-only conversion engine adapters for LocalConvert"
+
+[dependencies]
+toolkit-core = { path = "../toolkit-core" }

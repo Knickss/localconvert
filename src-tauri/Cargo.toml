@@ -1,0 +1,25 @@
+[package]
+name = "localconvert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline local document converter built with Tauri v2 and Rust"
+
+[lib]
+name = "localconvert_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-opener = "2"
+toolkit-core = { path = "../crates/toolkit-core" }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+toolkit-desktop-ext = { path = "../crates/toolkit-desktop-ext" }

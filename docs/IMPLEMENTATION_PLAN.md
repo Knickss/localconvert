@@ -21,7 +21,7 @@
 
 | Phase | Title | Status |
 | :--- | :--- | :--- |
-| **Phase 1** | Workspace Scaffold, Icons, Offline Tauri Shell & `toolkit-core` Foundation | `[ ] Pending` |
+| **Phase 1** | Workspace Scaffold, Icons, Offline Tauri Shell & `toolkit-core` Foundation | `[x] Completed` |
 | **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[ ] Pending` |
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[ ] Pending` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[ ] Pending` |
@@ -68,21 +68,21 @@ All phases work toward the first complete, shippable Windows `.exe` focused on *
 Initialize the Tauri v2 + Rust Cargo workspace + Vite/React/TypeScript/Tailwind/`shadcn/ui` frontend, generate all app icons from `assets/icon.png`, enforce strict offline Tauri capabilities, and define the foundational cross-platform types in `crates/toolkit-core`.
 
 ### Implementation Tasks
-- [ ] **Scaffold Frontend & Tauri v2 Shell:**
+- [x] **Scaffold Frontend & Tauri v2 Shell:**
   - Set up Vite + React 19 + TypeScript (`strict: true`) + Tailwind CSS + `shadcn/ui` base configuration and Lucide icons (`lucide-react`).
   - Configure `src-tauri/` for Tauri v2 with product name `LocalConvert`, identifier `com.localconvert.app`, sensible default window dimensions (e.g., `1120×760`, min `360×600`), and **strictly offline capabilities** (no external HTTP/fetch permissions; enable only local dialog/fs/reveal-in-folder capabilities needed).
-- [ ] **Generate Platform Icons:**
+- [x] **Generate Platform Icons:**
   - Run `tauri icon assets/icon.png` so Windows `.ico`, `.png` bundles, and mobile icon targets are generated into `src-tauri/icons/` and wired into `tauri.conf.json`.
-- [ ] **Create Rust Cargo Workspace (`Cargo.toml` at repo root):**
+- [x] **Create Rust Cargo Workspace (`Cargo.toml` at repo root):**
   - `crates/toolkit-core`: Pure cross-platform Rust library (**zero** `tauri`, `windows-sys`, or `winapi` dependencies).
   - `crates/toolkit-desktop-ext`: Optional desktop adapter crate stub.
   - `src-tauri`: Depends on `toolkit-core` (and `toolkit-desktop-ext` on desktop targets).
-- [ ] **Build `toolkit-core` Foundational Modules:**
+- [x] **Build `toolkit-core` Foundational Modules:**
   - `formats`: `DocFormat` enum covering all 12 formats (`Pdf`, `Docx`, `Odt`, `Rtf`, `Html`, `Md`, `Txt`, `Tex`, `Doc`, `Docm`, `Dotx`, `Pages`), `FormatRole` (`TwoWay` vs `InputOnly`), extensions, human-readable names, magic-byte + ZIP-entry sniffing (`detect_format`), and `CapabilityMatrix` (`get_supported_targets(source)` returning valid output formats—excluding `InputOnly` targets and identity `X → X`).
   - `ir`: `DocumentIR` intermediate AST (`DocumentMeta`, `Block` variants for headings, paragraphs, rich `Inline` runs with bold/italic/underline/strikethrough/code/links, ordered/unordered lists, tables, code blocks, math blocks, embedded images, horizontal rules, page breaks).
   - `io`: Platform-neutral `InputSource` / `OutputTarget` descriptors and RAII `TempJobDir` staging directory guard that automatically deletes temp files on `Drop` plus `sweep_orphaned_staging_dirs()` on startup.
   - `engines`: `DocumentReader`, `DocumentWriter`, and direct `ConversionEngine` traits + central `ConverterRegistry` skeleton.
-- [ ] **Expose Initial Health/Capability Tauri Command:**
+- [x] **Expose Initial Health/Capability Tauri Command:**
   - Wire `get_conversion_matrix` in `src-tauri` returning serialized format catalog & valid conversion pairs from `toolkit-core` to verify end-to-end Rust ↔ TypeScript IPC types.
 
 ### Verification & Exit Criteria

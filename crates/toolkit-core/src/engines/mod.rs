@@ -1,0 +1,390 @@
+use std::collections::HashMap;
+use std::io::{Read, Seek, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ToolkitError, ToolkitResult};
+use crate::formats::{DocFormat, EngineTier, FormatRole};
+use crate::io::TempJobDir;
+use crate::ir::DocumentIR;
+
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    canceled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub fn check(&self) -> ToolkitResult<()> {
+        if self.is_canceled() {
+            Err(ToolkitError::Canceled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageSize {
+    #[default]
+    A4,
+    Letter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversionOptions {
+    pub page_size: PageSize,
+    pub margin_pt: f32,
+}
+
+impl Default for ConversionOptions {
+    fn default() -> Self {
+        Self {
+            page_size: PageSize::A4,
+            margin_pt: 54.0,
+        }
+    }
+}
+
+pub struct ConversionContext<'a> {
+    pub options: &'a ConversionOptions,
+    pub cancel: &'a CancellationToken,
+    pub staging_dir: &'a TempJobDir,
+}
+
+pub trait DocumentReader: Send + Sync {
+    fn format(&self) -> DocFormat;
+
+    fn read(&self, input: &mut dyn ReadSeek, ctx: &ConversionContext<'_>)
+        -> ToolkitResult<DocumentIR>;
+}
+
+pub trait DocumentWriter: Send + Sync {
+    fn format(&self) -> DocFormat;
+
+    fn write(
+        &self,
+        doc: &DocumentIR,
+        output: &mut dyn Write,
+        ctx: &ConversionContext<'_>,
+    ) -> ToolkitResult<()>;
+}
+
+pub trait ConversionEngine: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn tier(&self) -> EngineTier;
+
+    fn supports(&self, source: DocFormat, target: DocFormat) -> bool;
+
+    fn convert(
+        &self,
+        source: DocFormat,
+        target: DocFormat,
+        input: &mut dyn ReadSeek,
+        output: &mut dyn Write,
+        ctx: &ConversionContext<'_>,
+    ) -> ToolkitResult<()>;
+}
+
+#[derive(Default)]
+pub struct ConverterRegistry {
+    readers: HashMap<DocFormat, Arc<dyn DocumentReader>>,
+    writers: HashMap<DocFormat, Arc<dyn DocumentWriter>>,
+    direct_engines: Vec<Arc<dyn ConversionEngine>>,
+}
+
+impl ConverterRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_reader(&mut self, reader: Arc<dyn DocumentReader>) {
+        self.readers.insert(reader.format(), reader);
+    }
+
+    pub fn register_writer(&mut self, writer: Arc<dyn DocumentWriter>) -> ToolkitResult<()> {
+        let format = writer.format();
+        if format.role() == FormatRole::InputOnly {
+            return Err(ToolkitError::CannotRegisterInputOnlyWriter(format));
+        }
+        self.writers.insert(format, writer);
+        Ok(())
+    }
+
+    pub fn register_direct_engine(&mut self, engine: Arc<dyn ConversionEngine>) {
+        self.direct_engines.push(engine);
+    }
+
+    pub fn has_reader(&self, format: DocFormat) -> bool {
+        self.readers.contains_key(&format)
+    }
+
+    pub fn has_writer(&self, format: DocFormat) -> bool {
+        self.writers.contains_key(&format)
+    }
+
+    pub fn can_convert(&self, source: DocFormat, target: DocFormat) -> bool {
+        if source == target || !target.is_output_supported() {
+            return false;
+        }
+        if self
+            .direct_engines
+            .iter()
+            .any(|engine| engine.supports(source, target))
+        {
+            return true;
+        }
+        self.has_reader(source) && self.has_writer(target)
+    }
+
+    pub fn convert(
+        &self,
+        source: DocFormat,
+        target: DocFormat,
+        input: &mut dyn ReadSeek,
+        output: &mut dyn Write,
+        ctx: &ConversionContext<'_>,
+    ) -> ToolkitResult<()> {
+        if source == target || !target.is_output_supported() {
+            return Err(ToolkitError::UnsupportedConversion {
+                source_format: source,
+                target_format: target,
+            });
+        }
+
+        ctx.cancel.check()?;
+
+        if let Some(engine) = self
+            .direct_engines
+            .iter()
+            .find(|engine| engine.supports(source, target))
+        {
+            return engine.convert(source, target, input, output, ctx);
+        }
+
+        let reader = self
+            .readers
+            .get(&source)
+            .ok_or(ToolkitError::MissingReader(source))?;
+        let writer = self
+            .writers
+            .get(&target)
+            .ok_or(ToolkitError::MissingWriter(target))?;
+
+        let doc = reader.read(input, ctx)?;
+        ctx.cancel.check()?;
+        writer.write(&doc, output, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use crate::ir::{Block, DocumentMeta, Inline};
+
+    use super::*;
+
+    struct MockReader {
+        format: DocFormat,
+        cancel_after_read: bool,
+    }
+
+    impl DocumentReader for MockReader {
+        fn format(&self) -> DocFormat {
+            self.format
+        }
+
+        fn read(
+            &self,
+            input: &mut dyn ReadSeek,
+            ctx: &ConversionContext<'_>,
+        ) -> ToolkitResult<DocumentIR> {
+            let mut text = String::new();
+            input.read_to_string(&mut text)?;
+            if self.cancel_after_read {
+                ctx.cancel.cancel();
+            }
+            Ok(DocumentIR {
+                meta: DocumentMeta {
+                    source_format: Some(self.format),
+                    ..DocumentMeta::default()
+                },
+                blocks: vec![Block::Paragraph(vec![Inline::plain(text)])],
+            })
+        }
+    }
+
+    struct MockWriter {
+        format: DocFormat,
+    }
+
+    impl DocumentWriter for MockWriter {
+        fn format(&self) -> DocFormat {
+            self.format
+        }
+
+        fn write(
+            &self,
+            doc: &DocumentIR,
+            output: &mut dyn Write,
+            _ctx: &ConversionContext<'_>,
+        ) -> ToolkitResult<()> {
+            output.write_all(doc.plain_text().as_bytes())?;
+            Ok(())
+        }
+    }
+
+    struct DirectOverrideEngine;
+
+    impl ConversionEngine for DirectOverrideEngine {
+        fn name(&self) -> &str {
+            "mock-direct"
+        }
+
+        fn tier(&self) -> EngineTier {
+            EngineTier::Embedded
+        }
+
+        fn supports(&self, source: DocFormat, target: DocFormat) -> bool {
+            source == DocFormat::Pages && target == DocFormat::Pdf
+        }
+
+        fn convert(
+            &self,
+            _source: DocFormat,
+            _target: DocFormat,
+            _input: &mut dyn ReadSeek,
+            output: &mut dyn Write,
+            _ctx: &ConversionContext<'_>,
+        ) -> ToolkitResult<()> {
+            output.write_all(b"%PDF-fast-path")?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn registry_rejects_input_only_writer() {
+        let mut registry = ConverterRegistry::new();
+        for fmt in DocFormat::RESCUE_INPUT_ONLY {
+            let err = registry
+                .register_writer(Arc::new(MockWriter { format: fmt }))
+                .expect_err("input-only writer must fail");
+            assert!(matches!(err, ToolkitError::CannotRegisterInputOnlyWriter(f) if f == fmt));
+        }
+    }
+
+    #[test]
+    fn registry_runs_ir_pipeline_direct_engine_and_cancellation() {
+        let mut registry = ConverterRegistry::new();
+        registry.register_reader(Arc::new(MockReader {
+            format: DocFormat::Md,
+            cancel_after_read: false,
+        }));
+        registry
+            .register_writer(Arc::new(MockWriter {
+                format: DocFormat::Txt,
+            }))
+            .expect("register txt writer");
+        registry.register_direct_engine(Arc::new(DirectOverrideEngine));
+
+        assert!(registry.can_convert(DocFormat::Md, DocFormat::Txt));
+        assert!(registry.can_convert(DocFormat::Pages, DocFormat::Pdf));
+        assert!(!registry.can_convert(DocFormat::Md, DocFormat::Md));
+        assert!(!registry.can_convert(DocFormat::Md, DocFormat::Docm));
+
+        let options = ConversionOptions::default();
+        let cancel = CancellationToken::new();
+        let staging = TempJobDir::new("registry-test").expect("create staging dir");
+        let ctx = ConversionContext {
+            options: &options,
+            cancel: &cancel,
+            staging_dir: &staging,
+        };
+
+        let mut input = Cursor::new(b"hello pipeline");
+        let mut output = Vec::new();
+        registry
+            .convert(DocFormat::Md, DocFormat::Txt, &mut input, &mut output, &ctx)
+            .expect("ir pipeline convert");
+        assert_eq!(output, b"hello pipeline");
+
+        let mut direct_input = Cursor::new(b"pages archive");
+        let mut direct_output = Vec::new();
+        registry
+            .convert(
+                DocFormat::Pages,
+                DocFormat::Pdf,
+                &mut direct_input,
+                &mut direct_output,
+                &ctx,
+            )
+            .expect("direct convert");
+        assert_eq!(direct_output, b"%PDF-fast-path");
+
+        // Cancel before conversion
+        cancel.cancel();
+        let mut canceled_input = Cursor::new(b"ignored");
+        let mut canceled_output = Vec::new();
+        let err = registry
+            .convert(
+                DocFormat::Md,
+                DocFormat::Txt,
+                &mut canceled_input,
+                &mut canceled_output,
+                &ctx,
+            )
+            .expect_err("canceled conversion must fail");
+        assert!(matches!(err, ToolkitError::Canceled));
+
+        // Cancel between read and write
+        let mut mid_registry = ConverterRegistry::new();
+        mid_registry.register_reader(Arc::new(MockReader {
+            format: DocFormat::Md,
+            cancel_after_read: true,
+        }));
+        mid_registry
+            .register_writer(Arc::new(MockWriter {
+                format: DocFormat::Txt,
+            }))
+            .expect("register txt writer");
+        let fresh_cancel = CancellationToken::new();
+        let mid_ctx = ConversionContext {
+            options: &options,
+            cancel: &fresh_cancel,
+            staging_dir: &staging,
+        };
+        let mut mid_input = Cursor::new(b"mid cancel");
+        let mut mid_output = Vec::new();
+        let mid_err = mid_registry
+            .convert(
+                DocFormat::Md,
+                DocFormat::Txt,
+                &mut mid_input,
+                &mut mid_output,
+                &mid_ctx,
+            )
+            .expect_err("mid-pipeline cancellation must fail");
+        assert!(matches!(mid_err, ToolkitError::Canceled));
+        assert!(mid_output.is_empty());
+    }
+}

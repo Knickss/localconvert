@@ -1,0 +1,19 @@
+# Dependencies
+/node_modules
+
+# Frontend build output
+/dist
+
+# Rust / Tauri build artifacts
+/target
+/src-tauri/target
+/src-tauri/gen/schemas
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.*

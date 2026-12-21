@@ -165,3 +165,13 @@ Even though Iteration 1 is Document Conversion, keep these rules intact so futur
   * **4 Input-Only Rescue Formats (`Input → Core Output`):** `DOC`, `DOCM`, `DOTX`, `PAGES` (never exposed as target output formats).
   * **11 Dropped Formats:** `SDW`, `LWP`, `WPS`, `ABW`, `ZABW`, `DOT`, `WPD`, `HWP`, `HWPX`, `DJVU`, `RST`. Do **not** pull in C++ legacy filter libraries (`libwpd`, `libwps`, `libstaroffice`) or GPLv2 `DjVuLibre`.
 * **Android Impact:** Eliminates legacy C++ NDK cross-compilation headaches and GPL license contamination; allows the entire Tier 1 document engine to build cleanly in **Pure Rust** (plus optional Apache/BSD-licensed Pdfium `.dll`/`.so`) across Windows and Android.
+
+### [2026-12-21] Phase 1 Foundation — Pure-Rust ZIP Sniffing & Strict Offline Capabilities
+* **Context:** Scaffolded the Cargo workspace (`toolkit-core`, `toolkit-desktop-ext`, `src-tauri`), Vite + React 19 + TypeScript + Tailwind v3.4 + `shadcn/ui` frontend, platform icon bundles, and Tauri v2 offline capability configuration.
+* **Decision / Constraint:**
+  * Configured `zip` v2 in `crates/toolkit-core/Cargo.toml` with `default-features = false, features = ["deflate"]` (resolved to `zip 2.6.1` backed by `flate2` + pure-Rust `miniz_oxide`) to avoid C `bzip2-sys`/`zstd-sys` build dependencies.
+  * Implemented extension-independent container sniffing in `toolkit-core::formats` reading bounded `[Content_Types].xml`, `mimetype`, `META-INF/manifest.xml`, `content.xml`, and `index.xml` entries (capped at 256 KB) and prioritizing `word/vbaProject.bin` so macro-enabled `.docm` files are detected as `Docm` even if renamed to `.docx`.
+  * Scoped `src-tauri/capabilities/default.json` to `["core:default", "dialog:default", "fs:default", "opener:allow-reveal-item-in-dir"]` instead of `opener:default` (which would enable opening external URLs) and locked `tauri.conf.json` CSP to local/IPC/asset origins only.
+  * Verified the workspace on Rust 1.100.1; note that Rust 1.100 emits `cargo::unused_dependencies` warnings by default, so unused `serde_json` was removed from `toolkit-core` while `toolkit-desktop-ext` remains wired in `src-tauri` for upcoming desktop engine discovery.
+  * Used Tailwind CSS v3.4 pure-JS PostCSS pipeline with `tailwind.config.ts` and `.dark` class CSS variables to match `shadcn/ui` conventions without native `@tailwindcss/oxide` binary overhead.
+* **Android Impact:** `cargo check --package toolkit-core --target aarch64-linux-android` succeeds with zero warnings and zero errors without an Android NDK C compiler, and Tauri icon generation emitted Android `mipmap-*` adaptive launcher resources alongside Windows `.ico` bundles.
