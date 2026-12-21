@@ -26,7 +26,8 @@
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[ ] Pending` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[ ] Pending` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[ ] Pending` |
-| **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & Production Windows `.exe` Build | `[ ] Pending` |
+| **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[ ] Pending` |
+| **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[ ] Pending` |
 
 ---
 
@@ -210,10 +211,10 @@ Deliver high-quality, 100% offline PDF generation and PDF-to-editable-document r
 
 ---
 
-## Phase 6 — Batch Job Scheduler, Live Zero-Byte IPC Wiring & Production Windows `.exe` Build
+## Phase 6 — Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration
 
 ### Objective
-Connect the full `toolkit-core` document conversion engine to the React UI with multi-core parallel batch execution, live progress streaming, instant cancellation, safe file output handling, and a verified production Windows `.exe` build.
+Connect the full `toolkit-core` document conversion engine to the React UI with multi-core parallel batch execution, live progress streaming, instant cancellation, and non-destructive output file safety.
 
 ### Implementation Tasks
 - [ ] **Platform-Aware `JobScheduler` (`crates/toolkit-core/src/jobs`):**
@@ -230,11 +231,32 @@ Connect the full `toolkit-core` document conversion engine to the React UI with 
   - Wire Tauri window drag-and-drop (`onDragDropEvent`) so dragging multiple mixed documents (`.pdf`, `.docx`, `.md`, `.pages`, `.tex`, etc.) anywhere onto the dropzone queues them immediately with smart default target formats (e.g., `PDF` defaults to `DOCX`; all non-PDF formats default to `PDF`).
   - Surface clear, human-friendly inline error messages per file (e.g., scanned PDF notice, password-protected file notice) without failing the rest of a multi-file batch.
   - Run startup `sweep_orphaned_staging_dirs()` on app launch.
-- [ ] **Final Verification & Production Windows Build:**
-  - Run full test suite (`cargo test --workspace`), clippy/lints, frontend `tsc --noEmit`, and Android portability check (`cargo check --package toolkit-core --target aarch64-linux-android`).
-  - Run `npm run tauri build` (or `cargo tauri build`) to verify the release Windows `.exe` and installer bundle cleanly with the Vault Emerald icon and strict offline capabilities.
 
 ### Verification & Exit Criteria
-- All automated checks (`cargo test --workspace`, `cargo check -p toolkit-core --target aarch64-linux-android`, TypeScript check, Vite build) pass with zero errors.
-- Production `tauri build` outputs a working `localconvert.exe` and Windows installer bundle.
-- All 6 phases in this document are marked `[x] Completed`, and any final architectural lessons are recorded in `docs/ARCHITECTURE.md`.
+- Full test suite (`cargo test --workspace`), clippy/lints, frontend `tsc --noEmit`, Vite build, and Android portability check (`cargo check --package toolkit-core --target aarch64-linux-android`) pass with zero errors.
+- Interactive end-to-end batch conversion, cancellation, drag-and-drop, and `Show in Folder` verified in `tauri dev`.
+
+---
+
+## Phase 7 — Production Windows `.exe` Build, `README.md` & GitHub Releases Setup
+
+### Objective
+Compile and optimize the production Windows `.exe` and installer, set up automated GitHub Releases workflows, add a public `README.md` with a direct download link, and publish the `v0.1.0` GitHub Release page on `Knickss/localconvert` so downloading the `.exe` is effortless.
+
+### Implementation Tasks
+- [ ] **Production Binary & Installer Configuration:**
+  - Tune Cargo `[profile.release]` (`lto = true`, `codegen-units = 1`, `strip = true`) for compact binary size and peak conversion speed.
+  - Verify Windows bundle metadata in `src-tauri/tauri.conf.json` (version `0.1.0`, publisher/description metadata, Vault Emerald `.ico`, NSIS setup `.exe` target) and run a clean production `tauri build`.
+  - Generate `SHA256SUMS.txt` checksums for the built Windows NSIS setup `.exe` and standalone `localconvert.exe` so users can verify download integrity.
+- [ ] **GitHub Actions CI & Automated Release Workflow (`.github/workflows/`):**
+  - `ci.yml`: Runs `cargo test --workspace`, `cargo check -p toolkit-core --target aarch64-linux-android`, and frontend type-check/build on pushes and PRs.
+  - `release.yml`: Triggered on `v*` tags (and `workflow_dispatch`); builds the Windows release binaries on `windows-latest`, generates `SHA256SUMS.txt`, and uploads the `.exe` artifacts directly to the GitHub Releases page so future versions publish automatically.
+- [ ] **Public `README.md` with Direct Download Access:**
+  - Create a concise root `README.md` featuring a prominent **Download for Windows (`.exe`)** link pointing straight to `https://github.com/Knickss/localconvert/releases/latest`, offline privacy highlights, the v0.1 12-format document support table, and local build instructions.
+- [ ] **Publish `v0.1.0` on GitHub Releases *(with user confirmation before push/release per `AGENTS.md`)*:**
+  - Once confirmed by the user, tag `v0.1.0` and publish the GitHub Release via `gh release create v0.1.0` attaching the Windows installer `.exe`, standalone portable `localconvert.exe`, and `SHA256SUMS.txt` with clean release notes.
+
+### Verification & Exit Criteria
+- Production `tauri build` completes cleanly and produces a working `localconvert.exe` and Windows NSIS setup `.exe` with embedded icons and strict offline permissions.
+- GitHub Releases page (`https://github.com/Knickss/localconvert/releases`) is live (upon user approval to push/publish) with one-click `.exe` downloads and `SHA256SUMS.txt`, linked directly from `README.md`.
+- All 7 phases in this document are marked `[x] Completed`, and any final release/packaging lessons are recorded in `docs/ARCHITECTURE.md`.
