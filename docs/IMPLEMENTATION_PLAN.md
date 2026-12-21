@@ -22,7 +22,7 @@
 | Phase | Title | Status |
 | :--- | :--- | :--- |
 | **Phase 1** | Workspace Scaffold, Icons, Offline Tauri Shell & `toolkit-core` Foundation | `[x] Completed` |
-| **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[ ] Pending` |
+| **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[x] Completed` |
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[ ] Pending` |
 | **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[ ] Pending` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[ ] Pending` |
@@ -98,22 +98,22 @@ Initialize the Tauri v2 + Rust Cargo workspace + Vite/React/TypeScript/Tailwind/
 Build the complete responsive frontend UI shell, dark-default theme toggle, sidebar navigation, CloudConvert-inspired file selection dropzone + conversion queue UI, Format Catalog section, and `PlatformBridge` abstraction.
 
 ### Implementation Tasks
-- [ ] **Theme Infrastructure (Dark Default):**
+- [x] **Theme Infrastructure (Dark Default):**
   - Implement a clean `ThemeProvider` defaulting to **`dark`** mode on first launch, persisting selection in `localStorage`, and toggling `.dark` cleanly without white flash on startup.
   - Configure Tailwind / `shadcn/ui` CSS variables for crisp dark and light surfaces, restrained borders, clear typography hierarchy, and Vault Emerald primary interactive accents (no decorative gradients).
-- [ ] **Frontend Platform Bridge (`src/lib/platform/bridge.ts`):**
+- [x] **Frontend Platform Bridge (`src/lib/platform/bridge.ts`):**
   - Isolate all OS interactions behind typed methods: `pickDocumentFiles()`, `pickOutputDirectory()`, `subscribeFileDrop()`, and `revealOutputFile()`—keeping React view components 100% free of direct desktop-only Tauri plugin imports.
-- [ ] **Application Layout Shell (`Header` + `Sidebar` + `Main`):**
+- [x] **Application Layout Shell (`Header` + `Sidebar` + `Main`):**
   - **Header:** Left side renders **`localconvert`** wordmark text only (**no logo/icon beside it**). Right side renders the **Dark / Light mode selector button** (accessible, keyboard- & touch-friendly). On narrow viewports (`< 768px`), include a clean sidebar sheet/drawer button.
   - **Sidebar:** Vertical navigation list for file categories:
     - **`Documents`** (active route/view).
     - **`Images`**, **`Audio`**, **`Video`** (placeholder nav buttons styled cleanly with subtle *"Soon"* label or non-jarring disabled/placeholder state—no broken routes).
-- [ ] **Documents Page — Central Selection Rectangle & Queue States:**
+- [x] **Documents Page — Central Selection Rectangle & Queue States:**
   - **Empty Dropzone State:** Centered rectangular component prompting `"Select your file to convert"` / `"or drop your files here."` with the primary `"Select File"` button and active drag-over visual feedback.
   - **Queued Files State:** Clean file list inside the central workspace when files are picked or dropped:
     - Per-file row: filename, source format badge, human-readable file size, `"Convert to"` target format selector (`shadcn/ui` Select populated dynamically from `get_conversion_matrix`!), status badge/progress bar, and remove/cancel/reveal action buttons.
     - Batch controls bar: `"+ Add more Files"`, output folder selector (defaults to same directory with safe non-overwriting filename, or user-chosen output folder), and primary `"Convert"` action button.
-- [ ] **Documents Page — Format Catalog Underneath:**
+- [x] **Documents Page — Format Catalog Underneath:**
   - Render the **`Format Catalog`** section directly below the central rectangle (full content width—**no Data Security assurance section**).
   - Left side: **`DOCUMENT FORMATS`** (`12 listed`) grid of crisp badges (`DOC`, `DOCM`, `DOCX`, `DOTX`, `HTML`, `MD`, `ODT`, `PAGES`, `PDF`, `RTF`, `TEX`, `TXT`) with subtle indicator/tooltip distinguishing Core Two-Way vs. Input-Only Rescue formats.
   - Right side: **`COMMON CONVERSION TYPES`** list (`PDF → DOCX`, `DOCX → PDF`, `MD → PDF`, `HTML → TXT`) with concise 3–4 word descriptions.

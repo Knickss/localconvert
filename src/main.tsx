@@ -2,7 +2,14 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import App from "@/App";
+import {
+  applyThemeToDocument,
+  getInitialTheme,
+  ThemeProvider,
+} from "@/lib/theme/theme-provider";
 import "@/index.css";
+
+applyThemeToDocument(getInitialTheme());
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -11,6 +18,8 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <App />
+    <ThemeProvider>
+      <App />
+    </ThemeProvider>
   </StrictMode>,
 );
