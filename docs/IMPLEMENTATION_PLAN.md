@@ -24,7 +24,7 @@
 | **Phase 1** | Workspace Scaffold, Icons, Offline Tauri Shell & `toolkit-core` Foundation | `[x] Completed` |
 | **Phase 2** | UI Shell, Dark/Light Theme & CloudConvert-Inspired Documents Workspace | `[x] Completed` |
 | **Phase 3** | Text, Markup & Typesetting Converters (`TXT`, `MD`, `HTML`, `RTF`, `TEX`) | `[x] Completed` |
-| **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[ ] Pending` |
+| **Phase 4** | Office & Rescue Document Converters (`DOCX`, `ODT` + `DOCM`, `DOTX`, `DOC`, `PAGES`) | `[x] Completed` |
 | **Phase 5** | Offline PDF Engine (`* → PDF` via Typst & Bundled Fonts + `PDF → *` Reconstruction) | `[ ] Pending` |
 | **Phase 6** | Batch Job Scheduler, Live Zero-Byte IPC Wiring & End-to-End Integration | `[ ] Pending` |
 | **Phase 7** | Production Windows `.exe` Build, `README.md` & GitHub Releases Setup | `[ ] Pending` |
@@ -160,21 +160,21 @@ Implement full two-way `DocumentReader` and `DocumentWriter` engines in `crates/
 Implement two-way OpenXML (`DOCX`) and OpenDocument (`ODT`) readers/writers plus the four input-only rescue readers (`DOCM`, `DOTX`, `DOC`, `PAGES`) in pure cross-platform Rust inside `crates/toolkit-core`.
 
 ### Implementation Tasks
-- [ ] **`DOCX` Two-Way Reader & Writer:**
+- [x] **`DOCX` Two-Way Reader & Writer:**
   - Reader: Open `.docx` ZIP archive (`zip` + `quick-xml`), parse `word/document.xml`, `word/styles.xml` (heading styles), `word/numbering.xml` (ordered/unordered lists), `word/_rels/document.xml.rels` (hyperlinks & image relationships), and `word/media/*` embedded images into `DocumentIR` (including paragraphs, run formatting, tables, page breaks).
   - Writer: Construct valid OOXML `.docx` archives (`[Content_Types].xml`, `_rels/.rels`, `word/document.xml`, `word/styles.xml`, `word/numbering.xml`, `word/_rels/document.xml.rels`, and embedded `word/media/*` images) verified against MS Word & LibreOffice schema expectations.
-- [ ] **`DOCM` & `DOTX` Input-Only Rescue Readers:**
+- [x] **`DOCM` & `DOTX` Input-Only Rescue Readers:**
   - Route `.docm` and `.dotx` inputs through the OpenXML reader while explicitly ignoring/stripping `word/vbaProject.bin` and macro relationships so rescued outputs are 100% macro-free.
-- [ ] **`ODT` Two-Way Reader & Writer:**
+- [x] **`ODT` Two-Way Reader & Writer:**
   - Reader: Parse ODF ZIP archives (`content.xml`, `styles.xml`, `meta.xml`, `Pictures/*`) handling `text:h`, `text:p`, `text:span` automatic styles, `text:list`, `table:table`, hyperlinks, and `draw:image` into `DocumentIR`.
   - Writer: Emit valid ODF 1.2/1.3 `.odt` ZIP packages (ensuring `mimetype` is the very first ZIP entry stored uncompressed with `CompressionMethod::Stored`, plus `META-INF/manifest.xml`, `styles.xml`, `content.xml`, and `Pictures/*`).
-- [ ] **`DOC` (Word 97–2003 Binary) Input-Only Rescue Reader:**
+- [x] **`DOC` (Word 97–2003 Binary) Input-Only Rescue Reader:**
   - Parse OLE2 Compound File Binary containers via the pure-Rust `cfb` crate: read `WordDocument` File Information Block (FIB) and `1Table`/`0Table` `Clx` Piece Table to decode compressed CP1252 and uncompressed UTF-16LE character streams, mapping paragraph boundaries (`\r`), table cell markers (`\x07`), and core character/heading properties into `DocumentIR` (with graceful error handling for encrypted/corrupted legacy `.doc` files).
-- [ ] **`PAGES` (Apple Pages) Input-Only Rescue Reader:**
+- [x] **`PAGES` (Apple Pages) Input-Only Rescue Reader:**
   - Inspect `.pages` packages via pure-Rust `zip`:
     1. Detect and expose embedded `QuickLook/Preview.pdf` bytes when present (enabling lossless visual rescue in Phase 5's `PAGES → PDF` fast path).
     2. Decode Apple iWork `.iwa` streams (framed Snappy compression via `snap` crate + Protobuf wire-format reader over `Index/Document.iwa` & archive chunks, plus XML fallback for legacy iWork '09 `index.xml`) to extract document text, paragraph hierarchy, and embedded media into `DocumentIR` for editable `PAGES → DOCX / ODT / MD / TXT / HTML / RTF / TEX` conversions.
-- [ ] **Register All Office & Rescue Formats in `ConverterRegistry`.**
+- [x] **Register All Office & Rescue Formats in `ConverterRegistry`.**
 
 ### Verification & Exit Criteria
 - Unit & integration tests in `crates/toolkit-core` testing `DOCX ↔ ODT`, `DOCX ↔ MD/HTML/RTF/TXT/TEX`, macro-stripping on `DOCM`/`DOTX`, OLE2 `.doc` piece-table extraction, and `.pages` archive extraction.

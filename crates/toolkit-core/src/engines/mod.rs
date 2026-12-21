@@ -10,12 +10,17 @@ use crate::formats::{DocFormat, EngineTier, FormatRole};
 use crate::io::TempJobDir;
 use crate::ir::DocumentIR;
 
+pub mod doc;
+pub mod docx;
 pub mod html;
 pub mod md;
+pub mod odt;
+pub mod pages;
 pub mod rtf;
 pub mod tex;
 mod text_util;
 pub mod txt;
+mod xml_util;
 
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
@@ -127,7 +132,21 @@ impl ConverterRegistry {
     pub fn with_builtin_engines() -> Self {
         let mut registry = Self::new();
         registry.register_text_markup_engines();
+        registry.register_office_and_rescue_engines();
         registry
+    }
+
+    pub fn register_office_and_rescue_engines(&mut self) {
+        self.register_reader(Arc::new(docx::DocxReader));
+        let _ = self.register_writer(Arc::new(docx::DocxWriter));
+
+        self.register_reader(Arc::new(odt::OdtReader));
+        let _ = self.register_writer(Arc::new(odt::OdtWriter));
+
+        self.register_reader(Arc::new(docx::DocmReader));
+        self.register_reader(Arc::new(docx::DotxReader));
+        self.register_reader(Arc::new(doc::DocReader));
+        self.register_reader(Arc::new(pages::PagesReader));
     }
 
     pub fn register_text_markup_engines(&mut self) {

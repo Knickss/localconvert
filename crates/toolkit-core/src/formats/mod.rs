@@ -349,6 +349,13 @@ pub fn detect_format<R: Read + Seek>(
         return ext_hint.as_deref().and_then(DocFormat::from_extension);
     }
 
+    if is_zip_signature(&prefix) {
+        if reader.seek(SeekFrom::Start(start_pos)).is_ok() {
+            return detect_zip_format(reader);
+        }
+        return None;
+    }
+
     let pdf_window = &prefix[..prefix.len().min(1024)];
     if contains_subslice(pdf_window, PDF_MAGIC) {
         return Some(DocFormat::Pdf);
@@ -367,13 +374,6 @@ pub fn detect_format<R: Read + Seek>(
             }
         }
         return Some(DocFormat::Doc);
-    }
-
-    if is_zip_signature(&prefix) {
-        if reader.seek(SeekFrom::Start(start_pos)).is_ok() {
-            return detect_zip_format(reader);
-        }
-        return None;
     }
 
     if starts_with_rtf(&prefix) {
