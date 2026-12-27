@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Image Format Registry, Magic-Byte Sniffing, Header Dimension Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 6** | End-to-End Stress Hardening, `README.md` Update & `v0.2.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
@@ -196,21 +196,21 @@ Implement the pure-Rust raster image decoding, safety validation, EXIF orientati
 Complete all **10 image formats (`72` conversion pairs)** in `crates/toolkit-core` by adding offline vector `SVG`/`SVGZ` rasterization (backed by bundled fonts) and 100% pure-Rust, permissively licensed `AVIF` (`TwoWay`) and `HEIC` (`InputOnly`) engines that pass Android portability checks without any C/NDK compiler.
 
 ### Implementation Tasks
-- [ ] **`SVG` / `SVGZ` Input-Only Vector Rasterizer (`crates/toolkit-core/src/engines/image/svg.rs`):**
+- [x] **`SVG` / `SVGZ` Input-Only Vector Rasterizer (`crates/toolkit-core/src/engines/image/svg.rs`):**
   - Add `resvg = "0.47"`, `usvg = "0.47"`, `tiny-skia = "0.11"` (matching the exact versions already present in `Cargo.lock`—inspect `Cargo.lock` first so zero duplicate crate versions are pulled!), and `flate2` (for `.svgz` decompression, bounded to `ImageSafetyLimits` max XML byte cap e.g. `32 MB` to block gzip bombs).
   - Configure `usvg::Options` strictly offline:
     - Share/populate an offline `fontdb::Database` (initialized lazily via `OnceLock`) loaded with LocalConvert's bundled fonts (`Noto Sans`, `Libertinus Serif`, `DejaVu Sans Mono` from `fonts.rs` / `typst-assets` + lazy local OS font scan) so `<text>` nodes inside SVGs render identically offline on Windows and Android.
     - Set custom `resources_dir: None` and ensure external `http://` / `https://` `<image>` href resolvers never perform network access (only embedded `data:` URIs are resolved).
   - **Vector-First Target Sizing:** Before allocating a `tiny_skia::Pixmap`, compute the final raster dimensions directly from `tree.size()` combined with `options.resize` (`Original`, `FitWithin`, or `ScalePercent`) so converting a `24 × 24` SVG icon with `FitWithin 1024 × 1024` (when upscaling or rendering to `ICO` `256 × 256`) rasterizes vector curves directly at sharp target resolution instead of upscaling a blurry `24 × 24` bitmap! Validate final `(width, height)` against `ImageSafetyLimits` before `Pixmap::new`.
-- [ ] **Permissive Pure-Rust `AVIF` Two-Way Engine (`crates/toolkit-core/src/engines/image/avif.rs`):**
+- [x] **Permissive Pure-Rust `AVIF` Two-Way Engine (`crates/toolkit-core/src/engines/image/avif.rs`):**
   - **License & NDK Pre-Check:** Before locking dependencies, verify every crate and transitive dependency in `Cargo.lock` uses only permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`) and invokes **zero** `cc` / `cmake` / `nasm` C/ASM build scripts on `aarch64-linux-android`. (Explicitly do **not** use `avif-native` / `dav1d-sys` or `AGPL-3.0` `zenavif` / `rav1d-safe`).
   - **Encode (`* → AVIF`):** Enable `image`'s pure-Rust `"avif"` feature (or `ravif` directly with `default-features = false` so single-threaded/Rayon worker control respects `JobScheduler` concurrency without spawning nested thread storms!), mapping `options.quality` (`1..=100`, default `80`) and balanced speed preset (e.g. speed `6`–`7` for responsive offline desktop/mobile encoding) with full RGB/RGBA alpha support.
   - **Decode (`AVIF → *`):** Integrate a verified permissive pure-Rust AV1/AVIF decoder (e.g., `heifer` or `avif-decode` + pure-Rust `rav1d` / `oxideav-avif` verified `MIT`/`Apache-2.0`/`BSD`), supporting 8/10/12-bit YUV/RGB + alpha plane conversion to `DynamicImage`, EXIF orientation extraction, and `ImageSafetyLimits` dimension enforcement before frame allocation.
-- [ ] **Permissive Pure-Rust `HEIC` / `HEIF` Input-Only Rescue Engine (`crates/toolkit-core/src/engines/image/heic.rs`):**
+- [x] **Permissive Pure-Rust `HEIC` / `HEIF` Input-Only Rescue Engine (`crates/toolkit-core/src/engines/image/heic.rs`):**
   - **License & NDK Pre-Check:** Select a verified permissive (`MIT OR Apache-2.0`) pure-Rust HEIC/HEIF still-image decoder (such as `heic-rs` or `heifer`—explicitly rejecting C++ `libheif-rs` and `AGPL-3.0` `heic`).
   - Support real-world Apple iPhone/iPad `.heic` / `.heif` containers: primary item resolution (`pitm`), grid tile compositing (`grid` + `iref` `dimg`), spatial transforms (`irot` rotation, `imir` mirror, `clap` clean aperture crop) + EXIF orientation, 8-bit and 10-bit YCbCr/monochrome to sRGB `DynamicImage` conversion, optional auxiliary alpha plane compositing, and strict grid-dimension bounds checks against `ImageSafetyLimits` + cooperative `CancellationToken` checks between grid tiles.
   - Return descriptive `ToolkitError::MalformedImage { format: ImageFormat::Heic, reason }` (or `UnsupportedImageFeature`) on unsupported video-track HEIF sequences or corrupted bitstreams rather than panicking.
-- [ ] **Register `SVG`, `AVIF`, and `HEIC` in `ImageConverterRegistry::with_builtin_engines()`:**
+- [x] **Register `SVG`, `AVIF`, and `HEIC` in `ImageConverterRegistry::with_builtin_engines()`:**
   - Confirm `ImageConverterRegistry::with_builtin_engines()` supports every single pair in `ImageCapabilityMatrix::default()` (`72` of `72` pairs).
 
 ### Verification & Exit Criteria

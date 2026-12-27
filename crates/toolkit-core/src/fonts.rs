@@ -214,7 +214,7 @@ impl FontProvider for DefaultFontProvider {
 /// - Libertinus Serif — SIL OFL 1.1
 /// - New Computer Modern & New Computer Modern Math — GUST Font License
 /// - DejaVu Sans Mono — Bitstream Vera / Public Domain
-fn bundled_font_slices() -> Vec<&'static [u8]> {
+pub(crate) fn bundled_font_slices() -> Vec<&'static [u8]> {
     let mut slices = vec![
         notosans::REGULAR_TTF,
         notosans::BOLD_TTF,
@@ -225,7 +225,7 @@ fn bundled_font_slices() -> Vec<&'static [u8]> {
     slices
 }
 
-fn system_font_dirs() -> Vec<PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     #[cfg(target_os = "windows")]

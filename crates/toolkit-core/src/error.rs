@@ -55,6 +55,9 @@ pub enum ToolkitError {
     #[error("Malformed {format} image: {reason}")]
     MalformedImage { format: ImageFormat, reason: String },
 
+    #[error("Unsupported {format} image feature: {reason}")]
+    UnsupportedImageFeature { format: ImageFormat, reason: String },
+
     #[error("Image dimensions {width}x{height} exceed safety limits (max dimension {max_dimension}px, max {max_pixels} pixels)")]
     ImageDimensionsTooLarge {
         width: u32,

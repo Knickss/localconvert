@@ -188,7 +188,7 @@ fn decode_with_image(bytes: &[u8]) -> DynamicImage {
 }
 
 #[test]
-fn registry_supports_all_42_core_raster_pairs_and_excludes_phase3_and_identity() {
+fn registry_supports_all_42_core_raster_pairs_and_excludes_input_only_and_identity() {
     let registry = ImageConverterRegistry::with_builtin_engines();
 
     let mut supported_count = 0usize;
@@ -207,9 +207,11 @@ fn registry_supports_all_42_core_raster_pairs_and_excludes_phase3_and_identity()
     }
     assert_eq!(supported_count, 42);
 
-    for unimplemented in [ImageFormat::Avif, ImageFormat::Heic, ImageFormat::Svg] {
-        assert!(!registry.can_convert(unimplemented, ImageFormat::Png));
-        assert!(!registry.can_convert(ImageFormat::Png, unimplemented));
+    for input_only in [ImageFormat::Heic, ImageFormat::Svg] {
+        assert!(
+            !registry.can_convert(ImageFormat::Png, input_only),
+            "input-only format {input_only} must never be a conversion target"
+        );
     }
 }
 

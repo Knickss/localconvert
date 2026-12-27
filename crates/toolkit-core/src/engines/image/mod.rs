@@ -9,8 +9,12 @@ use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{EngineTier, FormatRole, ImageFormat};
 use crate::io::TempJobDir;
 
+pub mod avif;
+pub mod heic;
 pub mod ico_codec;
+mod isobmff_heifer;
 pub mod raster;
+pub mod svg;
 pub mod transform;
 
 pub const MIN_QUALITY: u8 = 1;
@@ -315,8 +319,18 @@ impl ImageConverterRegistry {
     pub fn with_builtin_engines() -> Self {
         let mut registry = Self::new();
         registry.register_core_raster_engines();
-        // Phase 3 registers SVG, AVIF, and HEIC engines here.
+        registry.register_vector_and_modern_engines();
         registry
+    }
+
+    pub fn register_vector_and_modern_engines(&mut self) {
+        self.register_reader(Arc::new(svg::SvgReader));
+        self.register_direct_engine(Arc::new(svg::SvgToIcoEngine));
+
+        self.register_reader(Arc::new(avif::AvifReader));
+        let _ = self.register_writer(Arc::new(avif::AvifWriter));
+
+        self.register_reader(Arc::new(heic::HeicReader));
     }
 
     pub fn register_core_raster_engines(&mut self) {

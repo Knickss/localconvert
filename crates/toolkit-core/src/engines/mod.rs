@@ -58,6 +58,10 @@ impl CancellationToken {
             Ok(())
         }
     }
+
+    pub(crate) fn as_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
