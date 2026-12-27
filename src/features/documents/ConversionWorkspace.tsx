@@ -235,37 +235,56 @@ export function ConversionWorkspace({
             </div>
 
             <div className="flex flex-col gap-3 border-t bg-muted/20 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span
-                  title={outputDirectory ?? "Same folder as source"}
-                  className="max-w-[260px] truncate"
-                >
-                  {outputDirectory ?? "Same folder as source"}
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <span className="shrink-0 text-xs font-medium text-muted-foreground">
+                  Save to
                 </span>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={runtime !== "tauri" || isConverting}
-                  title={
-                    runtime === "tauri"
-                      ? "Choose a custom output folder"
-                      : "Folder selection is available in the desktop app"
-                  }
-                  onClick={() => void handleChooseOutputDirectory()}
-                  className="min-h-11 sm:min-h-8"
-                >
-                  Choose folder
-                </Button>
+
+                <div className="inline-flex min-h-11 max-w-full min-w-0 items-stretch overflow-hidden rounded-md border border-input bg-background sm:h-10 sm:min-h-10">
+                  <div
+                    title={
+                      outputDirectory ??
+                      "Each converted file is saved in the same folder as its original file."
+                    }
+                    className="flex min-w-0 items-center gap-2 px-3"
+                  >
+                    <FolderOpen
+                      className="h-4 w-4 shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <span
+                      className={cn(
+                        "max-w-[260px] truncate text-xs font-medium text-foreground",
+                        outputDirectory && "font-mono",
+                      )}
+                    >
+                      {outputDirectory ?? "Same folder as original"}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={runtime !== "tauri" || isConverting}
+                    title={
+                      runtime === "tauri"
+                        ? "Choose a custom output folder"
+                        : "Folder selection is available in the desktop app"
+                    }
+                    onClick={() => void handleChooseOutputDirectory()}
+                    className="inline-flex shrink-0 items-center border-l border-input px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {outputDirectory ? "Change" : "Choose"}
+                  </button>
+                </div>
+
                 {outputDirectory && (
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="outline"
                     size="sm"
                     disabled={isConverting}
                     onClick={() => setOutputDirectory(null)}
-                    className="min-h-11 text-muted-foreground hover:text-foreground sm:min-h-8"
+                    className="min-h-11 sm:h-10 sm:min-h-10"
                   >
                     Reset
                   </Button>
