@@ -4,14 +4,87 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-    branches: [main, dev]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  pr-guardrails:
+    name: PR & Architecture Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Verify version sync and offline capabilities
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "Could not find [workspace.package] version in Cargo.toml"
+          cargo_ver = m.group(1)
+
+          pkg_ver = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          tauri_conf = json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          tauri_ver = tauri_conf["version"]
+
+          if not (cargo_ver == pkg_ver == tauri_ver):
+              sys.exit(f"Version mismatch: Cargo.toml={cargo_ver}, package.json={pkg_ver}, tauri.conf.json={tauri_ver}")
+
+          csp = tauri_conf.get("app", {}).get("security", {}).get("csp")
+          if not csp or not isinstance(csp, str) or not csp.strip():
+              sys.exit("src-tauri/tauri.conf.json must define a non-empty CSP")
+
+          caps = json.loads(pathlib.Path("src-tauri/capabilities/default.json").read_text(encoding="utf-8"))
+          for perm in caps.get("permissions", []):
+              p = perm if isinstance(perm, str) else perm.get("identifier", "")
+              if p == "opener:default" or p.startswith("http:"):
+                  sys.exit(f"Forbidden network/opener permission in capabilities/default.json: {p}")
+
+          print(f"OK: versions aligned ({cargo_ver}) and offline capabilities intact.")
+          PY
+      - name: Verify permissive licenses and toolkit-core purity
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          meta = json.loads(
+              subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True)
+          )
+          bad_licenses = []
+          for pkg in meta["packages"]:
+              lic = pkg.get("license") or ""
+              if re.search(r"\b(A?L?GPL)\b", lic, re.IGNORECASE):
+                  # Allow multi-licensed crates that offer MIT or Apache-2.0 alongside LGPL (e.g. r-efi).
+                  if not ("MIT" in lic or "Apache-2.0" in lic):
+                      bad_licenses.append((pkg["name"], pkg["version"], lic))
+          if bad_licenses:
+              sys.exit(f"Disallowed copyleft crates found: {bad_licenses}")
+
+          tree = subprocess.check_output(
+              ["cargo", "tree", "-p", "toolkit-core", "--target", "aarch64-linux-android", "--edges", "normal", "--prefix", "none"],
+              text=True,
+          )
+          forbidden = [
+              line.strip()
+              for line in tree.splitlines()
+              if re.match(r"^(tauri|winapi|windows-sys)\b", line.strip())
+          ]
+          if forbidden:
+              sys.exit(f"Forbidden desktop/Tauri dependencies in toolkit-core: {forbidden}")
+
+          print("OK: licenses are permissive and toolkit-core has zero Tauri/Win32 dependencies.")
+          PY
+
   frontend:
     name: Frontend Typecheck & Build
     runs-on: ubuntu-latest
