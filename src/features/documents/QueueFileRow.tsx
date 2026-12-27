@@ -211,11 +211,11 @@ export function QueueFileRow({
           {item.status !== "converting" && (
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="icon"
               onClick={() => onRemove(item.id)}
               aria-label={`Remove ${item.name}`}
-              className="min-h-11 min-w-11 text-muted-foreground hover:text-foreground sm:h-9 sm:w-9 sm:min-h-9 sm:min-w-9"
+              className="min-h-11 min-w-11 border-destructive/50 text-destructive hover:border-destructive hover:bg-destructive/15 hover:text-destructive sm:h-9 sm:w-9 sm:min-h-9 sm:min-w-9"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>

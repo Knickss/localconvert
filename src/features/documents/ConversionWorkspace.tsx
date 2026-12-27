@@ -210,10 +210,10 @@ export function ConversionWorkspace({
                 </Button>
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
                   onClick={clearQueue}
-                  className="min-h-11 text-muted-foreground hover:text-foreground sm:min-h-9"
+                  className="min-h-11 sm:min-h-9"
                 >
                   Clear
                 </Button>
