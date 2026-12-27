@@ -8,8 +8,8 @@ import {
 } from "@/lib/formats/helpers";
 import type { MatrixRuntime } from "@/lib/ipc/capabilities";
 import {
-  cancelAllJobs,
   cancelJob,
+  cancelJobs,
   startBatchConversion as startBatchConversionIpc,
 } from "@/lib/ipc/conversion";
 import type { PickedFileDescriptor } from "@/lib/platform/bridge";
@@ -81,9 +81,10 @@ export function useDocumentQueue(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (runtime === "tauri" && jobToItemRef.current.size > 0) {
-        jobToItemRef.current.clear();
-        void cancelAllJobs().catch(() => {
+      const activeIds = Array.from(jobToItemRef.current.keys());
+      jobToItemRef.current.clear();
+      if (runtime === "tauri" && activeIds.length > 0) {
+        void cancelJobs(activeIds).catch(() => {
           // App may already be tearing down.
         });
       }
@@ -305,10 +306,10 @@ export function useDocumentQueue(
   );
 
   const clearQueue = useCallback(() => {
-    const hadActive = jobToItemRef.current.size > 0;
+    const activeIds = Array.from(jobToItemRef.current.keys());
     jobToItemRef.current.clear();
-    if (runtime === "tauri" && hadActive) {
-      void cancelAllJobs().catch(() => {
+    if (runtime === "tauri" && activeIds.length > 0) {
+      void cancelJobs(activeIds).catch(() => {
         // Ignore cleanup failure when no jobs remain.
       });
     }
@@ -346,11 +347,12 @@ export function useDocumentQueue(
   );
 
   const cancelAll = useCallback(() => {
-    if (jobToItemRef.current.size === 0) {
+    const activeIdList = Array.from(jobToItemRef.current.keys());
+    if (activeIdList.length === 0) {
       return;
     }
 
-    const activeIds = new Set(jobToItemRef.current.keys());
+    const activeIds = new Set(activeIdList);
     setItems((current) =>
       current.map((item) => {
         if (!item.activeJobId || !activeIds.has(item.activeJobId)) {
@@ -364,7 +366,7 @@ export function useDocumentQueue(
     );
 
     if (runtime === "tauri") {
-      void cancelAllJobs().catch(() => {
+      void cancelJobs(activeIdList).catch(() => {
         // Let terminal events settle active rows.
       });
     }

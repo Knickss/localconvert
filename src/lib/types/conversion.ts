@@ -83,6 +83,9 @@ export type JobErrorCode =
   | "unsupported_format"
   | "unsupported_conversion"
   | "malformed_document"
+  | "image_dimensions_too_large"
+  | "malformed_image"
+  | "unsupported_image_feature"
   | "io_error"
   | "internal_error";
 

@@ -30,7 +30,7 @@
 | **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
-| **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
+| **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
 | **Phase 6** | End-to-End Stress Hardening, `README.md` Update & `v0.2.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
 ---
@@ -265,16 +265,16 @@ Wire `ImageConverterRegistry` into `toolkit-core::jobs::JobScheduler` and expose
 Activate the **`Images`** navigation tab in the React frontend, ensure multi-tab queue persistence & drag-drop isolation between `Documents` and `Images`, and build the responsive, touch- and keyboard-accessible **Image Converter** workspace (`src/features/images/`).
 
 ### Implementation Tasks
-- [ ] **TypeScript Types, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
+- [x] **TypeScript Types, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
   - Create `src/lib/types/image.ts` defining `ImageFormat`, `ImageFormatInfo`, `ImageConversionPair`, `ImageCapabilityMatrix`, `ImageResizeMode`, `ImageConversionOptions`, `ImageFileInspection`, and `ImageBatchConversionRequest` (strict TypeScript, zero `any`), and extend `JobErrorCode` in `src/lib/types/conversion.ts` with the new image error codes.
   - Add `src/lib/ipc/image-capabilities.ts` (`loadImageConversionMatrix` calling `get_image_conversion_matrix` in Tauri, with an accurate 10-format preview matrix gated strictly by `!isTauri()`) and `src/lib/ipc/image-conversion.ts` (`inspectImageFiles`, `startImageBatchConversion`, plus `cancelJobs` in `conversion.ts`).
   - Extend `src/lib/platform/bridge.ts` (`PlatformBridge`) with `pickImageFiles(allowedExtensions)` and `inspectDroppedImagePaths(paths)` (or category-aware drop inspection so `subscribeFileDrop` provides raw dropped paths / category-inspected descriptors without misclassifying dropped `.png`/`.heic`/`.svg` files through the document inspector!).
     - **Important Detail:** Notice `buildNativeDescriptors` in `src/lib/platform/bridge.ts` currently calls `inspectFiles(paths)` (the document inspector!). Refactor `subscribeFileDrop` / `PlatformBridge` cleanly so `Documents` inspects dropped paths with `inspectFiles` and `Images` inspects dropped paths with `inspectImageFiles`, keeping React views 100% free of direct `@tauri-apps/*` plugin imports.
-- [ ] **Multi-Tab Navigation & Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`, `src/features/documents/`):**
+- [x] **Multi-Tab Navigation & Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`, `src/features/documents/`):**
   - Set `{ id: "images", label: "Images", icon: Image, available: true }` in `AppSidebar.tsx` (`Audio` and `Video` remain `available: false` with `"Soon"`).
   - Update `App.tsx` to keep both `<DocumentsPage isActive={activeCategory === "documents"} />` and `<ImagesPage isActive={activeCategory === "images"} />` mounted (hiding the inactive view with `hidden` / `aria-hidden`) so switching tabs mid-conversion **never** drops queue state or triggers unmount cancellation.
   - Pass `isActive` into `DocumentsPage` → `ConversionWorkspace` so `subscribeFileDrop` only processes drag/drop events when `isActive` is `true`, and update `useDocumentQueue`'s `clearQueue` / `cancelAll` to call `cancelJobs(ownActiveJobIds)` instead of global `cancelAllJobs()` so canceling documents never aborts active image jobs.
-- [ ] **Build the Images Converter Feature Module (`src/features/images/`):**
+- [x] **Build the Images Converter Feature Module (`src/features/images/`):**
   - `use-image-queue.ts`: Manages queued image items (including `width`, `height`, `sourceFormat`, `sourceRole`, `targetFormat`, status, progress, output info, error state), shared batch `ImageConversionOptions` (`quality: 85`, `resizeMode: "original"`, `maxWidth` / `maxHeight` / `scalePercent`, `doNotUpscale: true`, `backgroundHex: "#ffffff"`, `stripMetadata: true`, `icoMultiSize: true`), `"Set all to"` bulk target assignment (applying a chosen target format across all compatible idle/queued rows where `sourceFormat !== target`), live Zero-Byte `Channel<JobProgressEvent>` handling, and scoped `cancelJobs` cancellation.
   - `ImageOptionsPanel.tsx`: Clean, restrained inline settings bar inside the queue card (respecting `AGENTS.md` UI rules—no nested card clutter, no decorative gradients, `min-h-11` mobile touch targets, accessible labels):
     - **Quality** control (`1–100`, e.g. quick presets / clean numeric input or select: `95 Best`, `85 Balanced`, `75 Compact`, `60 Small`, or custom `1–100`; subtly indicates it applies to `JPG` & `AVIF` outputs).

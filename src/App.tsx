@@ -8,6 +8,7 @@ import {
 } from "@/components/layout/AppSidebar";
 import { Sheet } from "@/components/ui/sheet";
 import { DocumentsPage } from "@/features/documents/DocumentsPage";
+import { ImagesPage } from "@/features/images/ImagesPage";
 
 export function App() {
   const [activeCategory, setActiveCategory] =
@@ -30,7 +31,20 @@ export function App() {
         />
 
         <main className="min-w-0 flex-1">
-          <DocumentsPage />
+          <div
+            hidden={activeCategory !== "documents"}
+            aria-hidden={activeCategory !== "documents"}
+            className={activeCategory === "documents" ? undefined : "hidden"}
+          >
+            <DocumentsPage isActive={activeCategory === "documents"} />
+          </div>
+          <div
+            hidden={activeCategory !== "images"}
+            aria-hidden={activeCategory !== "images"}
+            className={activeCategory === "images" ? undefined : "hidden"}
+          >
+            <ImagesPage isActive={activeCategory === "images"} />
+          </div>
         </main>
       </div>
 
