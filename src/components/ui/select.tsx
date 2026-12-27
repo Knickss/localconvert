@@ -20,7 +20,7 @@ export interface SelectOption<T extends string = string> {
 }
 
 export interface SelectProps<T extends string = string> {
-  value: T;
+  value: T | null;
   onValueChange: (value: T) => void;
   options: SelectOption<T>[];
   placeholder?: string;
@@ -292,7 +292,14 @@ export function Select<T extends string>({
           className,
         )}
       >
-        <span className="truncate font-mono text-xs sm:text-sm">
+        <span
+          className={cn(
+            "truncate text-xs sm:text-sm",
+            selectedOption
+              ? "font-mono"
+              : "font-sans font-normal text-muted-foreground",
+          )}
+        >
           {selectedOption ? selectedOption.label : placeholder}
         </span>
         <ChevronDown

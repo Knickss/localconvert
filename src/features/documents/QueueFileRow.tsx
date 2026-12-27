@@ -165,9 +165,10 @@ export function QueueFileRow({
             value={item.targetFormat}
             onValueChange={(nextTarget) => onTargetChange(item.id, nextTarget)}
             options={targetOptions}
+            placeholder="Select…"
             ariaLabel={`Convert ${item.name} to`}
             disabled={item.status === "converting"}
-            className="w-[116px]"
+            className="w-[120px]"
           />
         </div>
 

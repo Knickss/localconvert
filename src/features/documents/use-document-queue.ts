@@ -39,7 +39,7 @@ export interface QueuedDocumentItem {
   isNativeHandle: boolean;
   sourceFormat: DocFormat;
   sourceRole: FormatRole;
-  targetFormat: DocFormat;
+  targetFormat: DocFormat | null;
   status: QueueItemStatus;
   progress: number;
   stage: string;
@@ -54,24 +54,6 @@ function createId(prefix: string): string {
     return `${prefix}-${crypto.randomUUID()}`;
   }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-function resolveDefaultTarget(
-  matrix: CapabilityMatrix,
-  sourceFormat: DocFormat,
-): DocFormat | null {
-  const formatInfo = getFormatById(matrix, sourceFormat);
-  const supported = getSupportedTargetFormats(matrix, sourceFormat);
-  if (supported.length === 0) {
-    return null;
-  }
-  if (
-    formatInfo &&
-    supported.some((target) => target.id === formatInfo.defaultTarget)
-  ) {
-    return formatInfo.defaultTarget;
-  }
-  return supported[0]?.id ?? null;
 }
 
 function formatSkippedList(names: string[]): string {
@@ -221,9 +203,9 @@ export function useDocumentQueue(
           continue;
         }
 
-        const targetFormat = resolveDefaultTarget(matrix, detected);
+        const supportedTargets = getSupportedTargetFormats(matrix, detected);
         const sourceInfo = getFormatById(matrix, detected);
-        if (!targetFormat || !sourceInfo) {
+        if (supportedTargets.length === 0 || !sourceInfo) {
           skippedNames.push(file.name);
           continue;
         }
@@ -243,7 +225,7 @@ export function useDocumentQueue(
           isNativeHandle: file.isNativeHandle,
           sourceFormat: detected,
           sourceRole: sourceInfo.role,
-          targetFormat,
+          targetFormat: null,
           status: "queued",
           progress: 0,
           stage: "Ready",
@@ -390,10 +372,11 @@ export function useDocumentQueue(
 
   const startBatchConversion = useCallback(() => {
     const toStart = itemsRef.current.filter(
-      (item) =>
-        item.status === "queued" ||
-        item.status === "canceled" ||
-        item.status === "error",
+      (item): item is QueuedDocumentItem & { targetFormat: DocFormat } =>
+        item.targetFormat !== null &&
+        (item.status === "queued" ||
+          item.status === "canceled" ||
+          item.status === "error"),
     );
     if (toStart.length === 0) {
       return;
@@ -494,9 +477,10 @@ export function useDocumentQueue(
   const isConverting = items.some((item) => item.status === "converting");
   const convertibleCount = items.filter(
     (item) =>
-      item.status === "queued" ||
-      item.status === "canceled" ||
-      item.status === "error",
+      item.targetFormat !== null &&
+      (item.status === "queued" ||
+        item.status === "canceled" ||
+        item.status === "error"),
   ).length;
   const completedCount = items.filter(
     (item) => item.status === "completed",
