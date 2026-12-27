@@ -10,6 +10,7 @@ use crate::formats::{DocFormat, EngineTier, FormatRole};
 use crate::io::TempJobDir;
 use crate::ir::DocumentIR;
 
+pub mod audio;
 pub mod doc;
 pub mod docx;
 pub mod html;
@@ -24,6 +25,13 @@ mod text_util;
 pub mod txt;
 mod xml_util;
 
+pub use audio::{
+    AudioBitDepth, AudioChannelMode, AudioConversionContext, AudioConversionOptions,
+    AudioConverterRegistry, AudioDecodeStream, AudioDecoder, AudioEncodeSpec, AudioEncodeStream,
+    AudioEncoder, AudioMediaSource, AudioSafetyLimits, AudioStreamInfo, AudioTags, AudioTrimRange,
+    DirectAudioEngine, PcmChunk, DEFAULT_BITRATE_KBPS, DEFAULT_CHUNK_FRAMES, MAX_BITRATE_KBPS,
+    MAX_CHUNK_FRAMES, MAX_SAMPLE_RATE_HZ, MIN_BITRATE_KBPS, MIN_SAMPLE_RATE_HZ,
+};
 pub use image::{
     DecodedImage, ImageConversionContext, ImageConversionEngine, ImageConversionOptions,
     ImageConverterRegistry, ImageReader, ImageResizeSpec, ImageSafetyLimits, ImageWriter,

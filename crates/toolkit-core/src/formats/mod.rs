@@ -1,3 +1,5 @@
+pub mod audio;
+pub use audio::*;
 pub mod image;
 pub use image::*;
 

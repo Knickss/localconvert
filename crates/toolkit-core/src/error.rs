@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::formats::{DocFormat, ImageFormat};
+use crate::formats::{AudioFormat, DocFormat, ImageFormat};
 
 #[derive(Debug, Error)]
 pub enum ToolkitError {
@@ -65,6 +65,42 @@ pub enum ToolkitError {
         max_dimension: u32,
         max_pixels: u64,
     },
+
+    #[error("Unsupported or unrecognized audio format")]
+    UnsupportedAudioFormat,
+
+    #[error("Conversion from {source_format} to {target_format} is not supported")]
+    UnsupportedAudioConversion {
+        source_format: AudioFormat,
+        target_format: AudioFormat,
+    },
+
+    #[error("No audio reader registered for format {0}")]
+    MissingAudioReader(AudioFormat),
+
+    #[error("No audio writer registered for format {0}")]
+    MissingAudioWriter(AudioFormat),
+
+    #[error("Cannot register a writer for input-only audio format {0}")]
+    CannotRegisterInputOnlyAudioWriter(AudioFormat),
+
+    #[error("Malformed {format} audio: {reason}")]
+    MalformedAudio { format: AudioFormat, reason: String },
+
+    #[error("Unsupported {format} audio codec: {codec}")]
+    UnsupportedAudioCodec { format: AudioFormat, codec: String },
+
+    #[error("The {format} container contains no audio track")]
+    NoAudioTrack { format: AudioFormat },
+
+    #[error("Audio duration ({duration_secs}s) exceeds safety limit ({max_duration_secs}s)")]
+    AudioDurationTooLong {
+        duration_secs: u64,
+        max_duration_secs: u64,
+    },
+
+    #[error("Encoded {format} output exceeds container size limit ({max_bytes} bytes)")]
+    AudioOutputTooLarge { format: AudioFormat, max_bytes: u64 },
 
     #[error("Operation canceled")]
     Canceled,
