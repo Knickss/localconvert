@@ -9,6 +9,10 @@ use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{EngineTier, FormatRole, ImageFormat};
 use crate::io::TempJobDir;
 
+pub mod ico_codec;
+pub mod raster;
+pub mod transform;
+
 pub const MIN_QUALITY: u8 = 1;
 pub const MAX_QUALITY: u8 = 100;
 pub const DEFAULT_QUALITY: u8 = 85;
@@ -235,6 +239,8 @@ pub struct DecodedImage {
     pub image: ::image::DynamicImage,
     pub source_format: ImageFormat,
     pub resize_applied: bool,
+    pub exif_metadata: Option<Vec<u8>>,
+    pub icc_profile: Option<Vec<u8>>,
 }
 
 impl DecodedImage {
@@ -243,6 +249,8 @@ impl DecodedImage {
             image,
             source_format,
             resize_applied: false,
+            exif_metadata: None,
+            icc_profile: None,
         }
     }
 }
@@ -305,8 +313,33 @@ impl ImageConverterRegistry {
     }
 
     pub fn with_builtin_engines() -> Self {
-        // Phase 2 and Phase 3 register the built-in raster, vector, AVIF, and HEIC engines here.
-        Self::new()
+        let mut registry = Self::new();
+        registry.register_core_raster_engines();
+        // Phase 3 registers SVG, AVIF, and HEIC engines here.
+        registry
+    }
+
+    pub fn register_core_raster_engines(&mut self) {
+        self.register_reader(Arc::new(raster::PngReader));
+        let _ = self.register_writer(Arc::new(raster::PngWriter));
+
+        self.register_reader(Arc::new(raster::JpgReader));
+        let _ = self.register_writer(Arc::new(raster::JpgWriter));
+
+        self.register_reader(Arc::new(raster::WebpReader));
+        let _ = self.register_writer(Arc::new(raster::WebpWriter));
+
+        self.register_reader(Arc::new(raster::GifReader));
+        let _ = self.register_writer(Arc::new(raster::GifWriter));
+
+        self.register_reader(Arc::new(raster::BmpReader));
+        let _ = self.register_writer(Arc::new(raster::BmpWriter));
+
+        self.register_reader(Arc::new(raster::TiffReader));
+        let _ = self.register_writer(Arc::new(raster::TiffWriter));
+
+        self.register_reader(Arc::new(ico_codec::IcoReader));
+        let _ = self.register_writer(Arc::new(ico_codec::IcoWriter));
     }
 
     pub fn register_reader(&mut self, reader: Arc<dyn ImageReader>) {
@@ -404,14 +437,23 @@ impl ImageConverterRegistry {
 
         let read_stage = format!("Reading {} image…", source.code());
         on_progress(20, &read_stage);
-        let decoded = reader.read(input, ctx)?;
+        let mut decoded = reader.read(input, ctx)?;
+        ctx.cancel.check()?;
+
+        let transform_stage = if ctx.options.resize != ImageResizeSpec::Original {
+            "Resizing image…"
+        } else {
+            "Transforming image…"
+        };
+        on_progress(55, transform_stage);
+        transform::apply_resize_if_needed(&mut decoded, ctx)?;
         ctx.cancel.check()?;
 
         let write_stage = format!("Encoding {} image…", target.code());
-        on_progress(65, &write_stage);
+        on_progress(75, &write_stage);
         writer.write(&decoded, output, ctx)?;
         ctx.cancel.check()?;
-        on_progress(85, "Finalizing image…");
+        on_progress(90, "Finalizing image…");
         Ok(())
     }
 }
@@ -643,7 +685,7 @@ mod tests {
             )
             .expect("pipeline convert");
         assert_eq!(output, b"PNG->WEBP");
-        assert_eq!(stages, vec![20, 65, 85]);
+        assert_eq!(stages, vec![20, 55, 75, 90]);
 
         let mut direct_in = Cursor::new(b"<svg/>");
         let mut direct_out = Vec::new();

@@ -27,7 +27,7 @@
 | Phase | Title | Primary Layer | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Image Format Registry, Magic-Byte Sniffing, Header Dimension Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
@@ -153,9 +153,9 @@ Establish the complete cross-platform image format domain in `crates/toolkit-cor
 Implement the pure-Rust raster image decoding, safety validation, EXIF orientation normalization, resizing, alpha-flattening, and encoding pipeline in `crates/toolkit-core` for all **7 core raster & icon two-way formats** (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO` — `42` pairwise conversions).
 
 ### Implementation Tasks
-- [ ] **Enable Pure-Rust Raster Crates Already Present in `Cargo.lock`:**
+- [x] **Enable Pure-Rust Raster Crates Already Present in `Cargo.lock`:**
   - Update `crates/toolkit-core/Cargo.toml` to enable `"bmp"`, `"tiff"`, and `"ico"` on `image = "0.25"` (alongside existing `"png"`, `"jpeg"`, `"gif"`, `"webp"`), and add `ico = "0.6"` and `kamadak-exif = "0.6"` (both already locked in `Cargo.lock` at `0.6.0` and `0.6.2`, 100% pure Rust, permissive MIT / BSD-2-Clause).
-- [ ] **Build Shared `ImageTransformPipeline` (`crates/toolkit-core/src/engines/image/transform.rs`):**
+- [x] **Build Shared `ImageTransformPipeline` (`crates/toolkit-core/src/engines/image/transform.rs`):**
   - **Pre-Decode Safety Check:** Enforce `ImageSafetyLimits` using reader dimensions / `image::ImageReader::limits(...)` **before** allocating pixel memory, returning `ToolkitError::ImageDimensionsTooLarge` on decompression bombs.
   - **EXIF Orientation Normalization (`1..=8`):** Inspect raw input stream with `exif::Reader` before/alongside decode; apply exact lossless orientation transforms (`rotate90`, `rotate180`, `rotate270`, `fliph`, `flipv`, transpose/transverse) to the `DynamicImage` so camera photos are canonically upright prior to pixel re-encoding (guaranteeing `strip_metadata: true` never causes rotated portrait photos).
   - **Resizing Engine:** Implement `ImageResizeSpec`:
@@ -164,7 +164,7 @@ Implement the pure-Rust raster image decoding, safety validation, EXIF orientati
     - `ScalePercent { percent: u16 }`: clamp cleanly (e.g., `1..=400%`) and check `ImageSafetyLimits`.
     - Resample using `FilterType::Lanczos3` with cooperative `CancellationToken` checks before and after resampling.
   - **Alpha-Channel Flattening Helper:** Composite `Rgba8` / `Rgba16` / `LumaA8` pixels cleanly onto `options.background` (`#FFFFFF` white by default, `#000000` black, or custom RGB) using integer/premultiplied-safe alpha blending whenever the target format does not support transparency (`JPG`).
-- [ ] **Implement All 7 Core Raster Format Codecs (`crates/toolkit-core/src/engines/image/raster.rs` & `ico_codec.rs`):**
+- [x] **Implement All 7 Core Raster Format Codecs (`crates/toolkit-core/src/engines/image/raster.rs` & `ico_codec.rs`):**
   - **`PNG`:** Decode 8/16-bit RGB/RGBA/Grayscale; encode lossless `PngEncoder` preserving alpha and 16-bit depth when applicable.
   - **`JPG`:** Decode via `image` (`zune-jpeg`); flatten alpha over `options.background`; encode via `JpegEncoder::new_with_quality(&mut output, options.quality)`.
   - **`WEBP`:** Decode lossy/lossless/alpha WebP; encode lossless RGBA/RGB WebP via pure-Rust `WebPEncoder::new_lossless`.
@@ -174,7 +174,7 @@ Implement the pure-Rust raster image decoding, safety validation, EXIF orientati
   - **`ICO` (`ico_codec.rs`):**
     - **Decode (`ICO → *`):** Open `ico::IconDir::read`, select the entry with the largest `(width * height, bits_per_pixel)` so `favicon.ico → PNG` extracts the crispest high-res frame rather than a `16×16` frame, and decode it to `DynamicImage`.
     - **Encode (`* → ICO`):** Never fail when source dimensions exceed `256×256`! Fit/center the image onto a transparent square canvas (preserving aspect ratio) using `FilterType::Lanczos3` and emit an `ico::IconDir` containing either the standard multi-resolution set `[16, 32, 48, 256]` (skipping sizes larger than the source's max dimension unless all are `< 16`, always including at least one crisp frame `<= 256`) when `ico_multi_size` is `true`, or a single `min(256, max_dim)` frame when `false`.
-- [ ] **Wire Builtin Raster Engines into `ImageConverterRegistry::with_builtin_engines()`:**
+- [x] **Wire Builtin Raster Engines into `ImageConverterRegistry::with_builtin_engines()`:**
   - Emit clear progress callbacks (`20%` reading/decoding, `55%` transforming/resizing, `75%` encoding, `90%` finalizing) and honor `CancellationToken` at every stage boundary.
 
 ### Verification & Exit Criteria
