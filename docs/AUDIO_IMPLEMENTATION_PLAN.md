@@ -27,7 +27,7 @@
 | Phase | Title | Primary Layer | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Audio Format Registry, Magic-Byte/Container Sniffing, `< 2 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 2** | Streaming $O(1)$-Memory PCM DSP Pipeline (`rubato` Resampling & Channel Mixing) & Lossless Codecs (`WAV`, `AIFF`, `FLAC`) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 2** | Streaming $O(1)$-Memory PCM DSP Pipeline (`rubato` Resampling & Channel Mixing) & Lossless Codecs (`WAV`, `AIFF`, `FLAC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
@@ -180,10 +180,10 @@ Establish the cross-platform audio format domain inside `crates/toolkit-core`—
 Build the constant-memory streaming PCM digital signal processing pipeline (sample normalization, clipping-safe channel mixing, `rubato` resampling, optional trim windowing, and tag sanitization) and implement full two-way lossless decoding & encoding for **`WAV`**, **`AIFF`**, and **`FLAC`** (`3 × 2 = 6` lossless pairs) in `crates/toolkit-core`.
 
 ### Implementation Tasks
-- [ ] **Add Verified Permissive Pure-Rust Lossless & DSP Crates:**
+- [x] **Add Verified Permissive Pure-Rust Lossless & DSP Crates:**
   - Add `hound = "3.5"` (`Apache-2.0`), `rubato` (`MIT OR Apache-2.0`), and `rusty_flac` (or `flacenc`, `Apache-2.0`) to `crates/toolkit-core/Cargo.toml`.
   - Immediately run `cargo metadata` license verification and `cargo check --package toolkit-core --target aarch64-linux-android` to confirm zero C/ASM build scripts and zero copyleft transitive dependencies.
-- [ ] **Implement Streaming PCM DSP Pipeline (`crates/toolkit-core/src/engines/audio/dsp.rs`):**
+- [x] **Implement Streaming PCM DSP Pipeline (`crates/toolkit-core/src/engines/audio/dsp.rs`):**
   - **Bounded Streaming Guarantee:** Process audio strictly in fixed chunks (`4,096` frames per chunk, `< 128 KiB` working memory) via pull/push chunk iterators/sinks—never collecting all frames of a file into a single `Vec<f32>`.
   - **Pre-Stream Safety Validation:** Enforce `AudioSafetyLimits` (`max_sample_rate_hz`, `max_channels`, `max_duration_secs`) before decoding packets, and enforce container byte caps (`4 GiB` 32-bit RIFF/FORM limit on `WAV`/`AIFF`) continuously during streaming writes.
   - **Sample Format Conversion & Dithering:** Convert `symphonia` `AudioBufferRef` variants (`U8`, `U16`, `U24`, `U32`, `S8`, `S16`, `S24`, `S32`, `F32`, `F64`) cleanly into normalized `[-1.0, 1.0]` planar/interleaved `f32` chunks, and quantize back to `i16` (with lightweight triangular TPDF dithering so 24-bit/float → 16-bit conversions stay free of quantization distortion!), `i24`, or `f32` with hard `[-1.0, 1.0]` NaN/Inf-safe clamping.
@@ -195,12 +195,12 @@ Build the constant-memory streaming PCM digital signal processing pipeline (samp
     - Wrap `rubato` (`FftFixedIn` synchronous resampler) in a stateful chunk adapter that buffers arbitrary decoder packet sizes into `rubato`'s fixed input chunk size, flushes trailing tail frames cleanly at EOF with exact expected output sample length (trimming FFT filter delay / zero-padding overhang!), and checks `CancellationToken` on every chunk.
     - Bypass `rubato` with zero overhead when `effective_target_rate == source_rate`.
   - **Optional Sample-Accurate Trim Window (`AudioTrimRange`):** Skip/slice decoded PCM frames outside `[start_ms, end_ms)` cleanly at sample precision when `options.trim` is set.
-- [ ] **Implement Two-Way `WAV`, `AIFF`, and `FLAC` Codecs (`crates/toolkit-core/src/engines/audio/`):**
+- [x] **Implement Two-Way `WAV`, `AIFF`, and `FLAC` Codecs (`crates/toolkit-core/src/engines/audio/`):**
   - **Shared `SymphoniaDecoder` (`symphonia_decoder.rs`):** Stream packets from `symphonia` format readers (`wav`, `aiff`, `flac`), decode via `symphonia::default::get_codecs()`, extract safe `AudioTags` when `strip_metadata == false`, handle recoverable frame errors cleanly without aborting the entire file on trailing junk bytes, and honor `CancellationToken` every packet.
   - **`WAV` Encoder (`wav.rs`):** Stream `16-bit PCM`, `24-bit PCM`, or `32-bit IEEE Float` WAVE via `TempJobDir` seekable staged file (`hound::WavWriter` / RIFF writer), guarding against `> 4 GiB` overflow (`ToolkitError::AudioOutputTooLarge`), and omitting INFO/ID3 chunks when `strip_metadata == true` (writing clean RIFF `LIST/INFO` tags only when `strip_metadata == false`).
   - **`AIFF` Encoder (`aiff.rs`):** Pure-Rust streaming IFF `FORM....AIFF` writer supporting `16-bit` and `24-bit` big-endian signed PCM (`BitDepth::Float32` maps cleanly to `24-bit` PCM in standard `AIFF`), writing exact 10-byte IEEE 754 80-bit extended-precision sample rate in `COMM`, streaming `SSND` blocks to `TempJobDir`, and back-patching `FORM`, `COMM.numSampleFrames`, and `SSND` sizes on finish.
   - **`FLAC` Encoder (`flac.rs`):** Pure-Rust streaming FLAC encoder (`rusty_flac` / `flacenc`, supporting `16-bit` and `24-bit` PCM; `Float32` maps to `24-bit`), writing Vorbis Comment block only when `strip_metadata == false` and ensuring valid `STREAMINFO` (sample rate, channels, bits-per-sample, exact `total_samples`, and 16-byte PCM MD5 checksum).
-- [ ] **Register Lossless Codecs in `AudioConverterRegistry::with_builtin_engines()`:**
+- [x] **Register Lossless Codecs in `AudioConverterRegistry::with_builtin_engines()`:**
   - Emit clear stage progress callbacks (`10%` probing stream, `15%–90%` streaming & encoding proportional to processed frames vs total frames, `95%` finalizing container headers).
 
 ### Verification & Exit Criteria

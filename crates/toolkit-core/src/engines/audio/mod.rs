@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::io::{Read, Seek, Write};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,50 @@ use crate::engines::CancellationToken;
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{AudioFormat, EngineTier, FormatRole};
 use crate::io::TempJobDir;
+
+pub mod aiff;
+pub mod dsp;
+pub mod flac;
+pub mod symphonia_decoder;
+pub mod wav;
+
+pub(crate) const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
+static AUDIO_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_audio_stage_seq() -> u64 {
+    AUDIO_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) struct StagingFileGuard {
+    pub(crate) path: PathBuf,
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn stream_copy_with_cancel(
+    reader: &mut File,
+    writer: &mut dyn Write,
+    cancel: &CancellationToken,
+) -> ToolkitResult<u64> {
+    let mut buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        cancel.check()?;
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        writer.write_all(&buf[..read])?;
+        total = total.saturating_add(read as u64);
+    }
+    Ok(total)
+}
 
 pub const MIN_BITRATE_KBPS: u16 = 24;
 pub const MAX_BITRATE_KBPS: u16 = 320;
@@ -232,6 +279,8 @@ pub struct AudioEncodeSpec {
     pub channels: u8,
     pub bit_depth: AudioBitDepth,
     pub bitrate_kbps: u16,
+    #[serde(default)]
+    pub dither: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,8 +495,21 @@ impl AudioConverterRegistry {
     }
 
     pub fn with_builtin_engines() -> Self {
-        // Phase 2-4 register Tier 1 pure-Rust decoders, encoders, and extractors here.
-        Self::new()
+        let mut registry = Self::new();
+        registry.register_lossless_engines();
+        // Phase 3-4 register lossy codecs and video-container audio extractors here.
+        registry
+    }
+
+    pub fn register_lossless_engines(&mut self) {
+        self.register_decoder(Arc::new(wav::WavDecoder));
+        let _ = self.register_encoder(Arc::new(wav::WavEncoder));
+
+        self.register_decoder(Arc::new(aiff::AiffDecoder));
+        let _ = self.register_encoder(Arc::new(aiff::AiffEncoder));
+
+        self.register_decoder(Arc::new(flac::FlacDecoder));
+        let _ = self.register_encoder(Arc::new(flac::FlacEncoder));
     }
 
     pub fn register_decoder(&mut self, decoder: Arc<dyn AudioDecoder>) {
@@ -551,15 +613,45 @@ impl AudioConverterRegistry {
 
         let normalized_options = ctx.options.normalized();
         let spec = encoder.negotiate_spec(&source_info, &normalized_options);
+        if spec.sample_rate_hz == 0 || spec.sample_rate_hz > ctx.limits.max_sample_rate_hz {
+            return Err(ToolkitError::MalformedAudio {
+                format: target,
+                reason: format!(
+                    "Negotiated sample rate ({} Hz) exceeds safety limit ({} Hz).",
+                    spec.sample_rate_hz, ctx.limits.max_sample_rate_hz
+                ),
+            });
+        }
+        if spec.channels == 0 || spec.channels > ctx.limits.max_channels {
+            return Err(ToolkitError::MalformedAudio {
+                format: target,
+                reason: format!(
+                    "Negotiated channel count ({}) exceeds safety limit ({}).",
+                    spec.channels, ctx.limits.max_channels
+                ),
+            });
+        }
+
         let tags = if normalized_options.strip_metadata {
             AudioTags::default()
         } else {
             decode_stream.tags().sanitized()
         };
 
+        let mut dsp_pipeline = dsp::AudioDspPipeline::new(
+            &source_info,
+            &spec,
+            normalized_options.trim,
+            ctx.limits.max_chunk_frames,
+        )?;
         let mut encode_stream = encoder.open(spec, &tags, output, ctx)?;
         let stream_stage = format!("Transcoding to {}…", target.code());
-        let total_frames = source_info.total_frames.filter(|&f| f > 0);
+        let total_frames = match (source_info.total_frames.filter(|&f| f > 0), dsp_pipeline.trim_end_frame()) {
+            (Some(total), Some(end)) => Some(total.min(end).max(1)),
+            (Some(total), None) => Some(total),
+            (None, Some(end)) => Some(end.max(1)),
+            (None, None) => None,
+        };
         let max_frames = ctx
             .limits
             .max_duration_secs
@@ -582,7 +674,7 @@ impl AudioConverterRegistry {
                     max_duration_secs: ctx.limits.max_duration_secs,
                 });
             }
-            encode_stream.write_chunk(&chunk, ctx)?;
+            dsp_pipeline.push_chunk(&chunk, encode_stream.as_mut(), ctx)?;
             if let Some(total) = total_frames {
                 let ratio = (processed_frames as f64 / total as f64).clamp(0.0, 1.0);
                 let percent = (15.0 + ratio * 75.0).round() as u8;
@@ -591,8 +683,13 @@ impl AudioConverterRegistry {
                     on_progress(last_percent, &stream_stage);
                 }
             }
+            if dsp_pipeline.is_finished() {
+                break;
+            }
         }
 
+        ctx.cancel.check()?;
+        dsp_pipeline.finish(encode_stream.as_mut(), ctx)?;
         ctx.cancel.check()?;
         on_progress(95, "Finalizing audio…");
         encode_stream.finish(ctx)?;
@@ -725,6 +822,7 @@ mod tests {
                 channels,
                 bit_depth: options.bit_depth,
                 bitrate_kbps: options.clamped_bitrate_kbps(),
+                dither: false,
             }
         }
 
