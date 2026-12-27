@@ -3,7 +3,7 @@ name = "localconvert"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Offline local document converter built with Tauri v2 and Rust"
+description = "Offline local document and image converter built with Tauri v2 and Rust"
 
 [lib]
 name = "localconvert_lib"

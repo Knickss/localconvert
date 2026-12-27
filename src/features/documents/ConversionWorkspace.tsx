@@ -21,11 +21,13 @@ import { useDocumentQueue } from "./use-document-queue";
 export interface ConversionWorkspaceProps {
   matrix: CapabilityMatrix;
   runtime: MatrixRuntime;
+  isActive?: boolean;
 }
 
 export function ConversionWorkspace({
   matrix,
   runtime,
+  isActive = true,
 }: ConversionWorkspaceProps) {
   const {
     items,
@@ -48,7 +50,15 @@ export function ConversionWorkspace({
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const enqueueFilesRef = useRef(enqueueFiles);
+  const mountedRef = useRef(true);
   enqueueFilesRef.current = enqueueFiles;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const allowedExtensions = useMemo(
     () => getAllAllowedExtensions(matrix),
@@ -56,6 +66,11 @@ export function ConversionWorkspace({
   );
 
   useEffect(() => {
+    if (!isActive) {
+      setIsDraggingOver(false);
+      return;
+    }
+
     let active = true;
     let unlisten: Unsubscribe | undefined;
 
@@ -74,7 +89,9 @@ export function ConversionWorkspace({
         }
         if (event.type === "drop") {
           setIsDraggingOver(false);
-          enqueueFilesRef.current(event.files);
+          if (mountedRef.current) {
+            enqueueFilesRef.current(event.files);
+          }
         }
       })
       .then((fn) => {
@@ -90,11 +107,12 @@ export function ConversionWorkspace({
 
     return () => {
       active = false;
+      setIsDraggingOver(false);
       if (unlisten) {
         unlisten();
       }
     };
-  }, []);
+  }, [isActive]);
 
   const handleSelectFiles = useCallback(async () => {
     setActionError(null);

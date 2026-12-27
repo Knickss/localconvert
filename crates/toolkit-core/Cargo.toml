@@ -3,19 +3,25 @@ name = "toolkit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform offline document conversion core for LocalConvert"
+description = "Cross-platform offline document and image conversion core for LocalConvert"
 
 [dependencies]
 base64 = "0.23"
 cfb = "0.14"
 encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 html5ever = "0.40"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+heifer = { version = "1", default-features = false, features = ["heic", "avif"] }
+ico = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
+imagesize = { version = "0.14", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "heif"] }
+kamadak-exif = "0.6"
 lopdf = { version = "0.48", default-features = false }
 mitex = "0.2.4"
 notosans = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
+resvg = "0.47"
 serde = { version = "1.0", features = ["derive"] }
 snap = "1.1"
 thiserror = "2.0"
@@ -24,3 +30,6 @@ typst-assets = { version = "=0.15.1", features = ["fonts"] }
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+heifer = { version = "1", default-features = false, features = ["heic", "avif", "encoder"] }

@@ -16,7 +16,11 @@ type MatrixState =
   | { status: "ready"; matrix: CapabilityMatrix; runtime: MatrixRuntime }
   | { status: "error"; message: string };
 
-export function DocumentsPage() {
+export interface DocumentsPageProps {
+  isActive?: boolean;
+}
+
+export function DocumentsPage({ isActive = true }: DocumentsPageProps) {
   const [state, setState] = useState<MatrixState>({ status: "loading" });
 
   const loadMatrix = useCallback(async () => {
@@ -80,7 +84,11 @@ export function DocumentsPage() {
 
       {state.status === "ready" && (
         <>
-          <ConversionWorkspace matrix={state.matrix} runtime={state.runtime} />
+          <ConversionWorkspace
+            matrix={state.matrix}
+            runtime={state.runtime}
+            isActive={isActive}
+          />
           <FormatCatalog matrix={state.matrix} />
         </>
       )}

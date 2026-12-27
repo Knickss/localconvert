@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::formats::DocFormat;
+use crate::formats::{DocFormat, ImageFormat};
 
 #[derive(Debug, Error)]
 pub enum ToolkitError {
@@ -33,6 +33,38 @@ pub enum ToolkitError {
 
     #[error("The PDF appears to be scanned or image-only with no extractable text layer")]
     ScannedPdfNoTextLayer,
+
+    #[error("Unsupported or unrecognized image format")]
+    UnsupportedImageFormat,
+
+    #[error("Conversion from {source_format} to {target_format} is not supported")]
+    UnsupportedImageConversion {
+        source_format: ImageFormat,
+        target_format: ImageFormat,
+    },
+
+    #[error("No image reader registered for format {0}")]
+    MissingImageReader(ImageFormat),
+
+    #[error("No image writer registered for format {0}")]
+    MissingImageWriter(ImageFormat),
+
+    #[error("Cannot register a writer for input-only image format {0}")]
+    CannotRegisterInputOnlyImageWriter(ImageFormat),
+
+    #[error("Malformed {format} image: {reason}")]
+    MalformedImage { format: ImageFormat, reason: String },
+
+    #[error("Unsupported {format} image feature: {reason}")]
+    UnsupportedImageFeature { format: ImageFormat, reason: String },
+
+    #[error("Image dimensions {width}x{height} exceed safety limits (max dimension {max_dimension}px, max {max_pixels} pixels)")]
+    ImageDimensionsTooLarge {
+        width: u32,
+        height: u32,
+        max_dimension: u32,
+        max_pixels: u64,
+    },
 
     #[error("Operation canceled")]
     Canceled,

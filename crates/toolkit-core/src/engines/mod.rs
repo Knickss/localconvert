@@ -13,6 +13,7 @@ use crate::ir::DocumentIR;
 pub mod doc;
 pub mod docx;
 pub mod html;
+pub mod image;
 pub mod md;
 pub mod odt;
 pub mod pages;
@@ -22,6 +23,12 @@ pub mod tex;
 mod text_util;
 pub mod txt;
 mod xml_util;
+
+pub use image::{
+    DecodedImage, ImageConversionContext, ImageConversionEngine, ImageConversionOptions,
+    ImageConverterRegistry, ImageReader, ImageResizeSpec, ImageSafetyLimits, ImageWriter,
+    RgbColor,
+};
 
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
@@ -50,6 +57,10 @@ impl CancellationToken {
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn as_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
     }
 }
 

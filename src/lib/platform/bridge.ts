@@ -3,7 +3,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getPathBasename, getPathParentDir } from "@/lib/formats/helpers";
 import { inspectFiles, revealInFolder } from "@/lib/ipc/conversion";
+import { inspectImageFiles } from "@/lib/ipc/image-conversion";
 import type { DocFormat, FileInspection } from "@/lib/types/conversion";
+import type { ImageFileInspection, ImageFormat } from "@/lib/types/image";
 
 export interface PickedFileDescriptor {
   path: string;
@@ -16,10 +18,33 @@ export interface PickedFileDescriptor {
   inspectionError?: string | null;
 }
 
+export interface PickedImageDescriptor {
+  path: string;
+  name: string;
+  sizeBytes: number | null;
+  parentDir: string | null;
+  isNativeHandle: boolean;
+  detectedFormat?: ImageFormat | null;
+  width?: number | null;
+  height?: number | null;
+  isDirectory?: boolean;
+  inspectionError?: string | null;
+}
+
 export type FileDropEvent =
   | { type: "enter"; paths: string[] }
   | { type: "leave" }
   | { type: "drop"; files: PickedFileDescriptor[] };
+
+export type ImageFileDropEvent =
+  | { type: "enter"; paths: string[] }
+  | { type: "leave" }
+  | { type: "drop"; files: PickedImageDescriptor[] };
+
+type GenericDropEvent<T> =
+  | { type: "enter"; paths: string[] }
+  | { type: "leave" }
+  | { type: "drop"; files: T[] };
 
 export type Unsubscribe = () => void;
 
@@ -28,9 +53,15 @@ export interface PlatformBridge {
   pickDocumentFiles: (
     allowedExtensions: string[],
   ) => Promise<PickedFileDescriptor[]>;
+  pickImageFiles: (
+    allowedExtensions: string[],
+  ) => Promise<PickedImageDescriptor[]>;
   pickOutputDirectory: (defaultPath?: string) => Promise<string | null>;
   subscribeFileDrop: (
     handler: (event: FileDropEvent) => void,
+  ) => Promise<Unsubscribe>;
+  subscribeImageFileDrop: (
+    handler: (event: ImageFileDropEvent) => void,
   ) => Promise<Unsubscribe>;
   revealOutputFile: (path: string) => Promise<boolean>;
 }
@@ -45,6 +76,23 @@ function descriptorFromInspection(
     parentDir: entry.parentDir ?? getPathParentDir(entry.path),
     isNativeHandle: true,
     detectedFormat: entry.detectedFormat,
+    isDirectory: entry.isDirectory,
+    inspectionError: entry.error,
+  };
+}
+
+function descriptorFromImageInspection(
+  entry: ImageFileInspection,
+): PickedImageDescriptor {
+  return {
+    path: entry.path,
+    name: entry.name || getPathBasename(entry.path),
+    sizeBytes: entry.sizeBytes,
+    parentDir: entry.parentDir ?? getPathParentDir(entry.path),
+    isNativeHandle: true,
+    detectedFormat: entry.detectedFormat,
+    width: entry.width,
+    height: entry.height,
     isDirectory: entry.isDirectory,
     inspectionError: entry.error,
   };
@@ -74,6 +122,32 @@ async function buildNativeDescriptors(
   }
 }
 
+async function buildNativeImageDescriptors(
+  paths: string[],
+): Promise<PickedImageDescriptor[]> {
+  if (paths.length === 0) {
+    return [];
+  }
+
+  try {
+    const inspected = await inspectImageFiles(paths);
+    return inspected.map(descriptorFromImageInspection);
+  } catch {
+    return paths.map((filePath) => ({
+      path: filePath,
+      name: getPathBasename(filePath),
+      sizeBytes: null,
+      parentDir: getPathParentDir(filePath),
+      isNativeHandle: true,
+      detectedFormat: undefined,
+      width: null,
+      height: null,
+      isDirectory: false,
+      inspectionError: null,
+    }));
+  }
+}
+
 function buildBrowserDescriptors(
   fileList: FileList | null,
 ): PickedFileDescriptor[] {
@@ -97,9 +171,35 @@ function buildBrowserDescriptors(
   return descriptors;
 }
 
-function pickFilesViaBrowserInput(
+function buildBrowserImageDescriptors(
+  fileList: FileList | null,
+): PickedImageDescriptor[] {
+  if (!fileList || fileList.length === 0) {
+    return [];
+  }
+  const descriptors: PickedImageDescriptor[] = [];
+  for (let i = 0; i < fileList.length; i += 1) {
+    const file = fileList.item(i);
+    if (!file) {
+      continue;
+    }
+    descriptors.push({
+      path: file.name,
+      name: file.name,
+      sizeBytes: typeof file.size === "number" ? file.size : null,
+      parentDir: null,
+      isNativeHandle: false,
+      width: null,
+      height: null,
+    });
+  }
+  return descriptors;
+}
+
+function pickFilesViaBrowserInput<T>(
   allowedExtensions: string[],
-): Promise<PickedFileDescriptor[]> {
+  mapFiles: (fileList: FileList | null) => T[],
+): Promise<T[]> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -119,7 +219,7 @@ function pickFilesViaBrowserInput(
       input.remove();
     };
 
-    const finish = (files: PickedFileDescriptor[]) => {
+    const finish = (files: T[]) => {
       if (settled) {
         return;
       }
@@ -129,7 +229,7 @@ function pickFilesViaBrowserInput(
     };
 
     const handleChange = () => {
-      finish(buildBrowserDescriptors(input.files));
+      finish(mapFiles(input.files));
     };
 
     const handleCancel = () => {
@@ -151,8 +251,9 @@ function hasDraggedFiles(event: DragEvent): boolean {
   return Array.from(types).includes("Files");
 }
 
-function subscribeBrowserFileDrop(
-  handler: (event: FileDropEvent) => void,
+function subscribeBrowserFileDrop<T>(
+  mapFiles: (fileList: FileList | null) => T[],
+  handler: (event: GenericDropEvent<T>) => void,
 ): Unsubscribe {
   let dragDepth = 0;
 
@@ -194,7 +295,7 @@ function subscribeBrowserFileDrop(
     }
     event.preventDefault();
     dragDepth = 0;
-    const files = buildBrowserDescriptors(event.dataTransfer?.files ?? null);
+    const files = mapFiles(event.dataTransfer?.files ?? null);
     handler({ type: "drop", files });
   };
 
@@ -215,7 +316,7 @@ export async function pickDocumentFiles(
   allowedExtensions: string[],
 ): Promise<PickedFileDescriptor[]> {
   if (!isTauri()) {
-    return pickFilesViaBrowserInput(allowedExtensions);
+    return pickFilesViaBrowserInput(allowedExtensions, buildBrowserDescriptors);
   }
 
   const selection = await open({
@@ -234,6 +335,34 @@ export async function pickDocumentFiles(
 
   const paths = Array.isArray(selection) ? selection : [selection];
   return buildNativeDescriptors(paths);
+}
+
+export async function pickImageFiles(
+  allowedExtensions: string[],
+): Promise<PickedImageDescriptor[]> {
+  if (!isTauri()) {
+    return pickFilesViaBrowserInput(
+      allowedExtensions,
+      buildBrowserImageDescriptors,
+    );
+  }
+
+  const selection = await open({
+    multiple: true,
+    directory: false,
+    title: "Select images to convert",
+    filters:
+      allowedExtensions.length > 0
+        ? [{ name: "Supported Images", extensions: allowedExtensions }]
+        : undefined,
+  });
+
+  if (selection === null) {
+    return [];
+  }
+
+  const paths = Array.isArray(selection) ? selection : [selection];
+  return buildNativeImageDescriptors(paths);
 }
 
 export async function pickOutputDirectory(
@@ -257,7 +386,7 @@ export async function subscribeFileDrop(
   handler: (event: FileDropEvent) => void,
 ): Promise<Unsubscribe> {
   if (!isTauri()) {
-    return subscribeBrowserFileDrop(handler);
+    return subscribeBrowserFileDrop(buildBrowserDescriptors, handler);
   }
 
   const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
@@ -272,6 +401,33 @@ export async function subscribeFileDrop(
     }
     if (payload.type === "drop") {
       void buildNativeDescriptors(payload.paths).then((files) => {
+        handler({ type: "drop", files });
+      });
+    }
+  });
+
+  return unlisten;
+}
+
+export async function subscribeImageFileDrop(
+  handler: (event: ImageFileDropEvent) => void,
+): Promise<Unsubscribe> {
+  if (!isTauri()) {
+    return subscribeBrowserFileDrop(buildBrowserImageDescriptors, handler);
+  }
+
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter") {
+      handler({ type: "enter", paths: payload.paths });
+      return;
+    }
+    if (payload.type === "leave") {
+      handler({ type: "leave" });
+      return;
+    }
+    if (payload.type === "drop") {
+      void buildNativeImageDescriptors(payload.paths).then((files) => {
         handler({ type: "drop", files });
       });
     }
@@ -298,7 +454,9 @@ export const platformBridge: PlatformBridge = {
     return isTauri();
   },
   pickDocumentFiles,
+  pickImageFiles,
   pickOutputDirectory,
   subscribeFileDrop,
+  subscribeImageFileDrop,
   revealOutputFile,
 };

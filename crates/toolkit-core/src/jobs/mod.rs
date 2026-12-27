@@ -8,9 +8,15 @@ use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engines::{CancellationToken, ConversionContext, ConversionOptions, ConverterRegistry};
+use crate::engines::{
+    CancellationToken, ConversionContext, ConversionOptions, ConverterRegistry,
+    ImageConversionContext, ImageConversionOptions, ImageConverterRegistry, ImageSafetyLimits,
+};
 use crate::error::{ToolkitError, ToolkitResult};
-use crate::formats::{detect_format, detect_format_from_path, DocFormat, FormatRole};
+use crate::formats::{
+    detect_format, detect_format_from_path, detect_image_format, probe_image_header, DocFormat,
+    FormatRole, ImageFormat,
+};
 use crate::io::{
     commit_staged_file_atomically, default_staging_root, normalize_path_reservation_key,
     resolve_non_destructive_output_path_with, InputSource, TempJobDir,
@@ -24,6 +30,8 @@ static FALLBACK_JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct PlatformResourceProfile {
     max_concurrent_jobs: usize,
     io_buffer_bytes: usize,
+    #[serde(default)]
+    image_safety_limits: ImageSafetyLimits,
 }
 
 impl PlatformResourceProfile {
@@ -34,6 +42,7 @@ impl PlatformResourceProfile {
         Self {
             max_concurrent_jobs,
             io_buffer_bytes: 256 * 1024,
+            image_safety_limits: ImageSafetyLimits::desktop(),
         }
     }
 
@@ -44,6 +53,7 @@ impl PlatformResourceProfile {
         Self {
             max_concurrent_jobs,
             io_buffer_bytes: 64 * 1024,
+            image_safety_limits: ImageSafetyLimits::mobile(),
         }
     }
 
@@ -62,7 +72,13 @@ impl PlatformResourceProfile {
         Self {
             max_concurrent_jobs: max_concurrent_jobs.max(1),
             io_buffer_bytes: io_buffer_bytes.max(8 * 1024),
+            image_safety_limits: ImageSafetyLimits::for_current_platform(),
         }
+    }
+
+    pub fn with_image_safety_limits(mut self, limits: ImageSafetyLimits) -> Self {
+        self.image_safety_limits = limits;
+        self
     }
 
     pub fn max_concurrent_jobs(&self) -> usize {
@@ -71,6 +87,10 @@ impl PlatformResourceProfile {
 
     pub fn io_buffer_bytes(&self) -> usize {
         self.io_buffer_bytes
+    }
+
+    pub fn image_safety_limits(&self) -> ImageSafetyLimits {
+        self.image_safety_limits
     }
 }
 
@@ -89,7 +109,24 @@ pub struct FileInspection {
     pub error: Option<String>,
 }
 
-pub fn inspect_local_path(path: &Path) -> FileInspection {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageFileInspection {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub detected_format: Option<ImageFormat>,
+    pub source_role: Option<FormatRole>,
+    pub default_target: Option<ImageFormat>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub supported: bool,
+    pub is_directory: bool,
+    pub error: Option<String>,
+}
+
+fn extract_path_parts(path: &Path) -> (String, String, Option<String>) {
     let path_string = path.to_string_lossy().into_owned();
     let name = path
         .file_name()
@@ -101,15 +138,23 @@ pub fn inspect_local_path(path: &Path) -> FileInspection {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.to_string_lossy().into_owned());
+    (path_string, name, parent_dir)
+}
+
+fn format_io_access_error(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "File could not be found.".to_string(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied when reading file.".to_string(),
+        _ => format!("Unable to access file: {err}"),
+    }
+}
+
+pub fn inspect_local_path(path: &Path) -> FileInspection {
+    let (path_string, name, parent_dir) = extract_path_parts(path);
 
     let metadata = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            let message = match err.kind() {
-                std::io::ErrorKind::NotFound => "File could not be found.".to_string(),
-                std::io::ErrorKind::PermissionDenied => "Permission denied when reading file.".to_string(),
-                _ => format!("Unable to access file: {err}"),
-            };
             return FileInspection {
                 path: path_string,
                 name,
@@ -120,7 +165,7 @@ pub fn inspect_local_path(path: &Path) -> FileInspection {
                 default_target: None,
                 supported: false,
                 is_directory: false,
-                error: Some(message),
+                error: Some(format_io_access_error(&err)),
             };
         }
     };
@@ -176,6 +221,107 @@ pub fn inspect_local_paths<S: AsRef<str>>(paths: &[S]) -> Vec<FileInspection> {
         .collect()
 }
 
+pub fn inspect_local_image_path(path: &Path) -> ImageFileInspection {
+    let (path_string, name, parent_dir) = extract_path_parts(path);
+
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return ImageFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes: None,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                width: None,
+                height: None,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    if metadata.is_dir() {
+        return ImageFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes: None,
+            detected_format: None,
+            source_role: None,
+            default_target: None,
+            width: None,
+            height: None,
+            supported: false,
+            is_directory: true,
+            error: Some("Folders cannot be converted directly.".to_string()),
+        };
+    }
+
+    let size_bytes = Some(metadata.len());
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return ImageFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                width: None,
+                height: None,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    let filename_hint = path.file_name().and_then(|s| s.to_str());
+    match probe_image_header(&mut file, filename_hint) {
+        Some(meta) => ImageFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes,
+            detected_format: Some(meta.format),
+            source_role: Some(meta.format.role()),
+            default_target: Some(meta.format.default_target()),
+            width: meta.width,
+            height: meta.height,
+            supported: true,
+            is_directory: false,
+            error: None,
+        },
+        None => ImageFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes,
+            detected_format: None,
+            source_role: None,
+            default_target: None,
+            width: None,
+            height: None,
+            supported: false,
+            is_directory: false,
+            error: Some("Unsupported or unrecognized image format.".to_string()),
+        },
+    }
+}
+
+pub fn inspect_local_image_paths<S: AsRef<str>>(paths: &[S]) -> Vec<ImageFileInspection> {
+    paths
+        .iter()
+        .map(|entry| inspect_local_image_path(Path::new(entry.as_ref())))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobErrorCode {
@@ -184,6 +330,9 @@ pub enum JobErrorCode {
     UnsupportedFormat,
     UnsupportedConversion,
     MalformedDocument,
+    ImageDimensionsTooLarge,
+    MalformedImage,
+    UnsupportedImageFeature,
     IoError,
     InternalError,
 }
@@ -227,6 +376,18 @@ pub struct JobRequest {
     pub options: ConversionOptions,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageJobRequest {
+    pub job_id: String,
+    pub input: InputSource,
+    pub source_format: Option<ImageFormat>,
+    pub target_format: ImageFormat,
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub options: ImageConversionOptions,
+}
+
 pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
     match err {
         ToolkitError::EncryptedPdf => (
@@ -254,6 +415,43 @@ pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
             JobErrorCode::MalformedDocument,
             format!("Could not read {format} document: {reason}"),
         ),
+        ToolkitError::UnsupportedImageFormat => (
+            JobErrorCode::UnsupportedFormat,
+            "This image format is not supported or could not be recognized.".to_string(),
+        ),
+        ToolkitError::UnsupportedImageConversion {
+            source_format,
+            target_format,
+        } => (
+            JobErrorCode::UnsupportedConversion,
+            format!("Converting from {source_format} to {target_format} is not supported."),
+        ),
+        ToolkitError::MalformedImage { format, reason } => (
+            JobErrorCode::MalformedImage,
+            format!("Could not read {format} image: {reason}"),
+        ),
+        ToolkitError::UnsupportedImageFeature { format, reason } => (
+            JobErrorCode::UnsupportedImageFeature,
+            format!("Unsupported {format} image feature: {reason}"),
+        ),
+        ToolkitError::ImageDimensionsTooLarge {
+            width,
+            height,
+            max_dimension,
+            max_pixels,
+        } => {
+            let pixel_limit = if *max_pixels >= 1_000_000 && *max_pixels % 1_000_000 == 0 {
+                format!("{} MP", max_pixels / 1_000_000)
+            } else {
+                format!("{max_pixels} pixels")
+            };
+            (
+                JobErrorCode::ImageDimensionsTooLarge,
+                format!(
+                    "This image ({width} × {height} px) exceeds safety limits (max {max_dimension} px per side, {pixel_limit})."
+                ),
+            )
+        }
         ToolkitError::Io(io_err) => {
             let message = match io_err.kind() {
                 std::io::ErrorKind::NotFound => "The source file could not be found.".to_string(),
@@ -270,8 +468,29 @@ pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
 
 type ProgressCallback = Arc<dyn Fn(JobProgressEvent) + Send + Sync + 'static>;
 
+enum QueuedPayload {
+    Document(JobRequest),
+    Image(ImageJobRequest),
+}
+
+impl QueuedPayload {
+    fn job_id(&self) -> &str {
+        match self {
+            QueuedPayload::Document(req) => &req.job_id,
+            QueuedPayload::Image(req) => &req.job_id,
+        }
+    }
+
+    fn set_job_id(&mut self, job_id: String) {
+        match self {
+            QueuedPayload::Document(req) => req.job_id = job_id,
+            QueuedPayload::Image(req) => req.job_id = job_id,
+        }
+    }
+}
+
 struct QueuedJob {
-    request: JobRequest,
+    payload: QueuedPayload,
     cancel: CancellationToken,
     on_event: ProgressCallback,
 }
@@ -286,7 +505,8 @@ struct SchedulerState {
     queue: Mutex<QueueInner>,
     condvar: Condvar,
     reserved_outputs: Mutex<HashSet<PathBuf>>,
-    registry: Arc<ConverterRegistry>,
+    doc_registry: Arc<ConverterRegistry>,
+    image_registry: Arc<ImageConverterRegistry>,
     staging_root: PathBuf,
     profile: PlatformResourceProfile,
 }
@@ -332,6 +552,20 @@ impl JobScheduler {
         profile: PlatformResourceProfile,
         staging_root: PathBuf,
     ) -> Self {
+        Self::with_registries(
+            registry,
+            Arc::new(ImageConverterRegistry::with_builtin_engines()),
+            profile,
+            staging_root,
+        )
+    }
+
+    pub fn with_registries(
+        doc_registry: Arc<ConverterRegistry>,
+        image_registry: Arc<ImageConverterRegistry>,
+        profile: PlatformResourceProfile,
+        staging_root: PathBuf,
+    ) -> Self {
         let state = Arc::new(SchedulerState {
             queue: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
@@ -340,7 +574,8 @@ impl JobScheduler {
             }),
             condvar: Condvar::new(),
             reserved_outputs: Mutex::new(HashSet::new()),
-            registry,
+            doc_registry,
+            image_registry,
             staging_root,
             profile,
         });
@@ -377,12 +612,28 @@ impl JobScheduler {
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
-        if requests.is_empty() {
+        let payloads = requests.into_iter().map(QueuedPayload::Document).collect();
+        self.submit_payloads(payloads, on_event)
+    }
+
+    pub fn submit_image_batch<F>(&self, requests: Vec<ImageJobRequest>, on_event: F) -> Vec<String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let payloads = requests.into_iter().map(QueuedPayload::Image).collect();
+        self.submit_payloads(payloads, on_event)
+    }
+
+    fn submit_payloads<F>(&self, payloads: Vec<QueuedPayload>, on_event: F) -> Vec<String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        if payloads.is_empty() {
             return Vec::new();
         }
 
         let callback: ProgressCallback = Arc::new(on_event);
-        let mut accepted_ids = Vec::with_capacity(requests.len());
+        let mut accepted_ids = Vec::with_capacity(payloads.len());
 
         {
             let mut guard = self
@@ -394,19 +645,19 @@ impl JobScheduler {
                 return Vec::new();
             }
 
-            for mut req in requests {
-                let job_id = if req.job_id.trim().is_empty() {
+            for mut payload in payloads {
+                let job_id = if payload.job_id().trim().is_empty() {
                     let seq = FALLBACK_JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
                     format!("job-{seq}")
                 } else {
-                    req.job_id.clone()
+                    payload.job_id().to_string()
                 };
-                req.job_id = job_id.clone();
+                payload.set_job_id(job_id.clone());
 
                 let cancel = CancellationToken::new();
                 guard.active_tokens.insert(job_id.clone(), cancel.clone());
                 guard.pending.push_back(QueuedJob {
-                    request: req,
+                    payload,
                     cancel,
                     on_event: Arc::clone(&callback),
                 });
@@ -438,11 +689,16 @@ impl JobScheduler {
                 token.cancel();
                 found = true;
             }
-            if let Some(pos) = guard.pending.iter().position(|job| job.request.job_id == job_id) {
+            if let Some(pos) = guard
+                .pending
+                .iter()
+                .position(|job| job.payload.job_id() == job_id)
+            {
                 if let Some(removed) = guard.pending.remove(pos) {
                     removed.cancel.cancel();
-                    guard.active_tokens.remove(&removed.request.job_id);
-                    canceled_pending = Some((removed.request.job_id, removed.on_event));
+                    let removed_id = removed.payload.job_id().to_string();
+                    guard.active_tokens.remove(&removed_id);
+                    canceled_pending = Some((removed_id, removed.on_event));
                     found = true;
                 }
             }
@@ -453,6 +709,52 @@ impl JobScheduler {
         }
 
         found
+    }
+
+    pub fn cancel_jobs(&self, job_ids: &[String]) -> usize {
+        if job_ids.is_empty() {
+            return 0;
+        }
+
+        let target_ids: HashSet<&str> = job_ids.iter().map(String::as_str).collect();
+        let mut canceled_pending: Vec<(String, ProgressCallback)> = Vec::new();
+        let mut canceled_count: usize = 0;
+
+        {
+            let mut guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &id in &target_ids {
+                if let Some(token) = guard.active_tokens.get(id) {
+                    token.cancel();
+                    canceled_count += 1;
+                }
+            }
+
+            let pending_count = guard.pending.len();
+            let mut remaining = VecDeque::with_capacity(pending_count);
+            while let Some(job) = guard.pending.pop_front() {
+                if target_ids.contains(job.payload.job_id()) {
+                    job.cancel.cancel();
+                    let removed_id = job.payload.job_id().to_string();
+                    if guard.active_tokens.remove(&removed_id).is_none() {
+                        canceled_count += 1;
+                    }
+                    canceled_pending.push((removed_id, job.on_event));
+                } else {
+                    remaining.push_back(job);
+                }
+            }
+            guard.pending = remaining;
+        }
+
+        for (job_id, callback) in canceled_pending {
+            callback(JobProgressEvent::Canceled { job_id });
+        }
+
+        canceled_count
     }
 
     pub fn cancel_all(&self) -> usize {
@@ -471,8 +773,9 @@ impl JobScheduler {
             }
             while let Some(job) = guard.pending.pop_front() {
                 job.cancel.cancel();
-                guard.active_tokens.remove(&job.request.job_id);
-                drained.push((job.request.job_id, job.on_event));
+                let removed_id = job.payload.job_id().to_string();
+                guard.active_tokens.remove(&removed_id);
+                drained.push((removed_id, job.on_event));
             }
         }
 
@@ -531,7 +834,7 @@ fn worker_loop(state: Arc<SchedulerState>) {
 }
 
 fn execute_job(state: &SchedulerState, job: QueuedJob) {
-    let job_id = job.request.job_id.clone();
+    let job_id = job.payload.job_id().to_string();
     let _active_guard = ActiveTokenGuard {
         state,
         job_id: job_id.clone(),
@@ -542,7 +845,14 @@ fn execute_job(state: &SchedulerState, job: QueuedJob) {
         return;
     }
 
-    match run_job_inner(state, &job) {
+    let result = match &job.payload {
+        QueuedPayload::Document(req) => {
+            run_document_job_inner(state, req, &job.cancel, &job.on_event)
+        }
+        QueuedPayload::Image(req) => run_image_job_inner(state, req, &job.cancel, &job.on_event),
+    };
+
+    match result {
         Ok((output_path, output_size)) => {
             (job.on_event)(JobProgressEvent::Completed {
                 job_id,
@@ -564,10 +874,13 @@ fn execute_job(state: &SchedulerState, job: QueuedJob) {
     }
 }
 
-fn run_job_inner(state: &SchedulerState, job: &QueuedJob) -> ToolkitResult<(PathBuf, u64)> {
-    let job_id = &job.request.job_id;
-    let cancel = &job.cancel;
-    let on_event = &job.on_event;
+fn run_document_job_inner(
+    state: &SchedulerState,
+    req: &JobRequest,
+    cancel: &CancellationToken,
+    on_event: &ProgressCallback,
+) -> ToolkitResult<(PathBuf, u64)> {
+    let job_id = &req.job_id;
 
     cancel.check()?;
     let staging_dir = TempJobDir::in_root(&state.staging_root, job_id)?;
@@ -578,30 +891,29 @@ fn run_job_inner(state: &SchedulerState, job: &QueuedJob) -> ToolkitResult<(Path
         stage: "Preparing file…".to_string(),
     });
 
-    let mut reader = job.request.input.open_seekable()?;
+    let mut reader = req.input.open_seekable()?;
     cancel.check()?;
 
-    let source_format = match job.request.source_format {
+    let source_format = match req.source_format {
         Some(fmt) => fmt,
         None => {
-            let detected = detect_format(&mut reader, Some(job.request.input.display_name()))
+            let detected = detect_format(&mut reader, Some(req.input.display_name()))
                 .ok_or(ToolkitError::UnsupportedFormat)?;
             reader.seek(SeekFrom::Start(0))?;
             detected
         }
     };
 
-    if !job.request.target_format.is_output_supported() || source_format == job.request.target_format
-    {
+    if !req.target_format.is_output_supported() || source_format == req.target_format {
         return Err(ToolkitError::UnsupportedConversion {
             source_format,
-            target_format: job.request.target_format,
+            target_format: req.target_format,
         });
     }
 
     let staged_output_path = staging_dir.file_path("converted.out");
     let ctx = ConversionContext {
-        options: &job.request.options,
+        options: &req.options,
         cancel,
         staging_dir: &staging_dir,
     };
@@ -609,9 +921,9 @@ fn run_job_inner(state: &SchedulerState, job: &QueuedJob) -> ToolkitResult<(Path
     {
         let file = File::create(&staged_output_path)?;
         let mut writer = BufWriter::with_capacity(state.profile.io_buffer_bytes(), file);
-        state.registry.convert_with_progress(
+        state.doc_registry.convert_with_progress(
             source_format,
-            job.request.target_format,
+            req.target_format,
             &mut *reader,
             &mut writer,
             &ctx,
@@ -635,14 +947,118 @@ fn run_job_inner(state: &SchedulerState, job: &QueuedJob) -> ToolkitResult<(Path
         stage: "Saving output file…".to_string(),
     });
 
-    let input_path = match &job.request.input {
+    commit_output_atomically(
+        state,
+        &staged_output_path,
+        &req.input,
+        req.output_dir.as_deref(),
+        req.target_format.primary_extension(),
+        cancel,
+    )
+}
+
+fn run_image_job_inner(
+    state: &SchedulerState,
+    req: &ImageJobRequest,
+    cancel: &CancellationToken,
+    on_event: &ProgressCallback,
+) -> ToolkitResult<(PathBuf, u64)> {
+    let job_id = &req.job_id;
+
+    cancel.check()?;
+    let staging_dir = TempJobDir::in_root(&state.staging_root, job_id)?;
+
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 5,
+        stage: "Preparing file…".to_string(),
+    });
+
+    let mut reader = req.input.open_seekable()?;
+    cancel.check()?;
+
+    let source_format = match req.source_format {
+        Some(fmt) => fmt,
+        None => {
+            let detected = detect_image_format(&mut reader, Some(req.input.display_name()))
+                .ok_or(ToolkitError::UnsupportedImageFormat)?;
+            reader.seek(SeekFrom::Start(0))?;
+            detected
+        }
+    };
+
+    if !req.target_format.is_output_supported() || source_format == req.target_format {
+        return Err(ToolkitError::UnsupportedImageConversion {
+            source_format,
+            target_format: req.target_format,
+        });
+    }
+
+    let normalized_options = req.options.normalized();
+    let limits = state.profile.image_safety_limits();
+    let staged_output_path = staging_dir.file_path("converted.out");
+    let ctx = ImageConversionContext {
+        options: &normalized_options,
+        limits: &limits,
+        cancel,
+        staging_dir: &staging_dir,
+    };
+
+    {
+        let file = File::create(&staged_output_path)?;
+        let mut writer = BufWriter::with_capacity(state.profile.io_buffer_bytes(), file);
+        state.image_registry.convert_with_progress(
+            source_format,
+            req.target_format,
+            &mut *reader,
+            &mut writer,
+            &ctx,
+            |percent, stage| {
+                if !cancel.is_canceled() {
+                    on_event(JobProgressEvent::Running {
+                        job_id: job_id.clone(),
+                        percent,
+                        stage: stage.to_string(),
+                    });
+                }
+            },
+        )?;
+        writer.flush()?;
+    }
+    drop(reader);
+
+    cancel.check()?;
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 95,
+        stage: "Saving output file…".to_string(),
+    });
+
+    commit_output_atomically(
+        state,
+        &staged_output_path,
+        &req.input,
+        req.output_dir.as_deref(),
+        req.target_format.primary_extension(),
+        cancel,
+    )
+}
+
+fn commit_output_atomically(
+    state: &SchedulerState,
+    staged_output_path: &Path,
+    input: &InputSource,
+    output_dir: Option<&Path>,
+    target_ext: &str,
+    cancel: &CancellationToken,
+) -> ToolkitResult<(PathBuf, u64)> {
+    let input_path = match input {
         InputSource::LocalPath { path, .. } => path.as_path(),
         InputSource::ContentUri { uri, .. } => {
             return Err(ToolkitError::UnresolvedPlatformUri(uri.clone()));
         }
     };
 
-    let target_ext = job.request.target_format.primary_extension();
     let mut last_err: Option<ToolkitError> = None;
 
     for _ in 0..MAX_COMMIT_COLLISION_RETRIES {
@@ -651,12 +1067,12 @@ fn run_job_inner(state: &SchedulerState, job: &QueuedJob) -> ToolkitResult<(Path
         let (final_path, _reservation) = reserve_output_path(
             &state.reserved_outputs,
             input_path,
-            job.request.output_dir.as_deref(),
+            output_dir,
             target_ext,
         );
 
         match commit_staged_file_atomically(
-            &staged_output_path,
+            staged_output_path,
             &final_path,
             cancel,
             state.profile.io_buffer_bytes(),

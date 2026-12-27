@@ -26,6 +26,7 @@ export interface SelectProps<T extends string = string> {
   placeholder?: string;
   ariaLabel?: string;
   disabled?: boolean;
+  mono?: boolean;
   className?: string;
 }
 
@@ -65,6 +66,7 @@ export function Select<T extends string>({
   placeholder = "Select…",
   ariaLabel,
   disabled = false,
+  mono = true,
   className,
 }: SelectProps<T>) {
   const listboxId = useId();
@@ -296,7 +298,9 @@ export function Select<T extends string>({
           className={cn(
             "truncate text-xs sm:text-sm",
             selectedOption
-              ? "font-mono"
+              ? mono
+                ? "font-mono"
+                : "font-sans"
               : "font-sans font-normal text-muted-foreground",
           )}
         >
@@ -354,7 +358,12 @@ export function Select<T extends string>({
                   )}
                 >
                   <span className="min-w-0">
-                    <span className="block truncate font-mono text-xs font-medium sm:text-sm">
+                    <span
+                      className={cn(
+                        "block truncate text-xs font-medium sm:text-sm",
+                        mono ? "font-mono" : "font-sans",
+                      )}
+                    >
                       {option.label}
                     </span>
                     {option.description && (

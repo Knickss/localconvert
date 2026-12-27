@@ -28,6 +28,13 @@ export async function cancelJob(jobId: string): Promise<boolean> {
   return invoke<boolean>("cancel_job", { jobId });
 }
 
+export async function cancelJobs(jobIds: string[]): Promise<number> {
+  if (jobIds.length === 0) {
+    return 0;
+  }
+  return invoke<number>("cancel_jobs", { jobIds });
+}
+
 export async function cancelAllJobs(): Promise<number> {
   return invoke<number>("cancel_all_jobs");
 }
