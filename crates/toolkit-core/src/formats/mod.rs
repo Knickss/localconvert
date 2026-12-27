@@ -1,3 +1,6 @@
+pub mod image;
+pub use image::*;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

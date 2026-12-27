@@ -9,8 +9,10 @@ description = "Cross-platform offline document conversion core for LocalConvert"
 base64 = "0.23"
 cfb = "0.14"
 encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 html5ever = "0.40"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+imagesize = { version = "0.14", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "heif"] }
 lopdf = { version = "0.48", default-features = false }
 mitex = "0.2.4"
 notosans = "0.1"

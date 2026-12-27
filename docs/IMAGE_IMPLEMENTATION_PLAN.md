@@ -26,7 +26,7 @@
 
 | Phase | Title | Primary Layer | Status |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Image Format Registry, Magic-Byte Sniffing, Header Dimension Probing & Domain Types | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 1** | Image Format Registry, Magic-Byte Sniffing, Header Dimension Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
@@ -114,12 +114,12 @@ Exposed as accepted inputs (with dashed `Rescue` / `Vector` badges) and **never*
 Establish the complete cross-platform image format domain in `crates/toolkit-core`—including the 10-format registry, `ImageCapabilityMatrix` (`72` pairs), extension-independent magic-byte/ISOBMFF/SVG sniffing, fast `< 1 ms` header dimension probing, `ImageConversionOptions`, safety limits, and `ImageConverterRegistry` traits—without modifying the frontend or `src-tauri` yet.
 
 ### Implementation Tasks
-- [ ] **Create `ImageFormat` & `ImageCapabilityMatrix` (`crates/toolkit-core/src/formats/image.rs`, re-exported from `formats`):**
+- [x] **Create `ImageFormat` & `ImageCapabilityMatrix` (`crates/toolkit-core/src/formats/image.rs`, re-exported from `formats`):**
   - Define `ImageFormat` (`Png`, `Jpg`, `Webp`, `Avif`, `Gif`, `Bmp`, `Tiff`, `Ico`, `Heic`, `Svg`) with `#[serde(rename_all = "lowercase")]`.
   - Reuse `FormatRole` (`TwoWay` for the 8 core formats; `InputOnly` for `Heic` and `Svg`) and `EngineTier` (`Embedded`).
   - Provide `ALL` (`10`), `CORE_TWO_WAY` (`8`), `INPUT_ONLY` (`2`), `code()`, `display_name()`, `primary_extension()`, `extensions()` (including `.jpeg`/`.jfif`, `.tif`, `.dib`, `.heif`, `.svgz`), `from_extension()`, `supports_lossy_quality()`, `supports_alpha()`, and sensible `default_target()` (`Heic → Jpg`, `Svg → Png`, `Png → Webp`, `Jpg → Webp`, other formats `→ Png`).
   - Build `ImageFormatInfo`, `ImageConversionPair`, and `ImageCapabilityMatrix::default()` generating all `72` valid pairs (`source != target` and `target.is_output_supported()`), attaching `ConversionOptionSpec` metadata per target format (`quality` for `Jpg`/`Avif`, `background` for `Jpg`/`Bmp`, `icoPreset` for `Ico`, plus universal `resize` and `stripMetadata`).
-- [ ] **Implement Extension-Independent Image Magic-Byte & Container Sniffing (`detect_image_format`):**
+- [x] **Implement Extension-Independent Image Magic-Byte & Container Sniffing (`detect_image_format`):**
   - Support `detect_image_format<R: Read + Seek>`, `detect_image_format_from_path`, and `detect_image_format_from_bytes` without trusting renamed file extensions (e.g., a WebP or HEIC file saved as `.jpg` must detect as `Webp` or `Heic`):
     - `PNG` (`\x89PNG\r\n\x1A\n`), `JPG` (`\xFF\xD8\xFF`), `GIF` (`GIF87a` / `GIF89a`), `WEBP` (`RIFF` + 4-byte length + `WEBP`).
     - `BMP` (`BM` header with plausible file/header offset checks so arbitrary text starting with `"BM"` is never misclassified as `BMP`!).
@@ -127,11 +127,11 @@ Establish the complete cross-platform image format domain in `crates/toolkit-cor
     - `ICO` (`\x00\x00\x01\x00` with non-zero image count and valid 16-byte directory entry structure).
     - ISOBMFF `ftyp` box parser (`[size: u32 BE][b"ftyp"][major_brand: 4B][minor_version: 4B][compatible_brands...]` within bounded header bytes): classify `avif`/`avis` as `ImageFormat::Avif`, and `heic`/`heix`/`hevc`/`hevx`/`mif1`/`msf1` (preferring brand scan across compatible brands when `mif1` wraps `avif` vs `heic`!) as `ImageFormat::Heic`.
     - `SVG` & `.svgz`: bounded UTF-8/UTF-16 XML probe (`64 KB` max) detecting `<svg` root element (explicitly distinguishing standalone `<svg>` from `<!DOCTYPE html>` / `<html>` documents with inline SVGs!) plus gzip `\x1F\x8B` bounded header decompression via `flate2::read::GzDecoder` for `.svgz`.
-- [ ] **Implement Zero-Decode Header Dimension Prober (`probe_image_header`):**
+- [x] **Implement Zero-Decode Header Dimension Prober (`probe_image_header`):**
   - Add `imagesize = "0.14"` to `crates/toolkit-core/Cargo.toml` (already locked at `0.14.0` in `Cargo.lock` and `flate2` via `zip` / direct pure-Rust dep if needed for `.svgz`).
   - Implement `ImageHeaderMetadata { format: ImageFormat, width: Option<u32>, height: Option<u32> }`:
     - Use `imagesize::reader_size` / custom bounded header fallback for `ICO` (reporting the largest entry's dimensions, noting `0` in an ICO entry header means `256`!), ISOBMFF `ispe` box dimensions if `imagesize` returns early, and bounded XML attribute parsing (`width`, `height`, or `viewBox`) for `SVG`/`SVGZ`.
-- [ ] **Define Image Options, Safety Limits, Error Variants & Engine Registry Skeleton (`crates/toolkit-core/src/engines/image/`):**
+- [x] **Define Image Options, Safety Limits, Error Variants & Engine Registry Skeleton (`crates/toolkit-core/src/engines/image/`):**
   - Extend `ToolkitError` (`crates/toolkit-core/src/error.rs`) with clear image variants: `UnsupportedImageFormat`, `UnsupportedImageConversion { source_format: ImageFormat, target_format: ImageFormat }`, `MalformedImage { format: ImageFormat, reason: String }`, `ImageDimensionsTooLarge { width: u32, height: u32, max_dimension: u32, max_pixels: u64 }` (preserving all existing document error variants untouched).
   - Define `ImageConversionOptions` (`quality: u8` clamped `1..=100`, `resize: ImageResizeSpec`, `background: RgbColor` default `#FFFFFF`, `strip_metadata: bool` default `true`, `ico_multi_size: bool` default `true`), `ImageSafetyLimits` (`desktop()` vs `mobile()`), `ImageConversionContext<'a>`, and `ImageConverterRegistry` skeleton enforcing `CannotRegisterInputOnlyImageWriter`.
 
