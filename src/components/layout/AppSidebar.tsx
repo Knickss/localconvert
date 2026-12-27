@@ -105,7 +105,7 @@ export function AppSidebar({
   onSelectCategory,
 }: AppSidebarProps) {
   return (
-    <aside className="hidden w-56 shrink-0 flex-col border-r bg-muted/20 md:flex">
+    <aside className="sticky top-14 hidden h-[calc(100dvh-3.5rem)] w-56 shrink-0 flex-col overflow-y-auto border-r bg-muted/20 md:flex">
       <SidebarNav
         activeCategory={activeCategory}
         onSelectCategory={onSelectCategory}
