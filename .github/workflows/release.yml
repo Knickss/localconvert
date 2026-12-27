@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-windows:
     name: Build & Publish Windows Release
@@ -32,6 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -45,9 +50,11 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run tests and Android portability check
+      - name: Run tests, lint, and Android portability check
         run: |
           cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo check --package toolkit-core --target aarch64-linux-android
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

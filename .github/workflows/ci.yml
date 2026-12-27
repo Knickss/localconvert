@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 concurrency:
@@ -33,11 +33,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --package toolkit-core --target aarch64-linux-android
+      - run: cargo clippy --package toolkit-core --target aarch64-linux-android
 
   windows-workspace:
-    name: Windows Tests & Android Check
+    name: Windows Tests & Lint
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,10 +49,10 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       # Build frontend first so ../dist exists for tauri::generate_context!()
       - run: npm run build
       - run: cargo test --workspace
-      - run: cargo check --package toolkit-core --target aarch64-linux-android
+      - run: cargo clippy --workspace --all-targets
