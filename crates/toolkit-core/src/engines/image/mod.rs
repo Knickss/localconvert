@@ -27,6 +27,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_quality() -> u8 {
+    DEFAULT_QUALITY
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RgbColor {
@@ -106,6 +110,7 @@ pub enum ImageResizeSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageConversionOptions {
+    #[serde(default = "default_quality")]
     pub quality: u8,
     #[serde(default)]
     pub resize: ImageResizeSpec,

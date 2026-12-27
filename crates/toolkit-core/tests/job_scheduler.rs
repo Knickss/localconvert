@@ -8,16 +8,20 @@ use std::time::{Duration, Instant};
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream};
 use toolkit_core::engines::{
-    ConversionContext, ConversionOptions, ConverterRegistry, DocumentReader, DocumentWriter,
-    ReadSeek,
+    ConversionContext, ConversionOptions, ConverterRegistry, DecodedImage, DocumentReader,
+    DocumentWriter, ImageConversionContext, ImageConversionOptions, ImageConverterRegistry,
+    ImageReader, ImageResizeSpec, ImageSafetyLimits, ImageWriter, ReadSeek,
 };
-use toolkit_core::error::ToolkitResult;
-use toolkit_core::formats::{detect_format_from_bytes, DocFormat, FormatRole};
+use toolkit_core::error::{ToolkitError, ToolkitResult};
+use toolkit_core::formats::{
+    detect_format_from_bytes, detect_image_format_from_bytes, probe_image_header_from_bytes,
+    DocFormat, FormatRole, ImageFormat,
+};
 use toolkit_core::io::{InputSource, TempJobDir};
 use toolkit_core::ir::{Block, DocumentIR, DocumentMeta, Inline};
 use toolkit_core::jobs::{
-    inspect_local_paths, JobErrorCode, JobProgressEvent, JobRequest, JobScheduler,
-    PlatformResourceProfile,
+    classify_error, inspect_local_image_paths, inspect_local_paths, ImageJobRequest, JobErrorCode,
+    JobProgressEvent, JobRequest, JobScheduler, PlatformResourceProfile,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -725,4 +729,710 @@ fn inspect_local_paths_uses_magic_bytes_and_flags_invalid_entries() {
     assert!(!results[4].is_directory);
     assert_eq!(results[4].size_bytes, None);
     assert!(results[4].error.is_some());
+}
+
+fn build_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgba([
+            ((x * 7) % 256) as u8,
+            ((y * 11) % 256) as u8,
+            180,
+            255,
+        ]);
+    }
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png fixture");
+    out.into_inner()
+}
+
+fn build_svg_bytes(width: u32, height: u32) -> Vec<u8> {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><rect x="0" y="0" width="{width}" height="{height}" fill="#10b981"/></svg>"##
+    )
+    .into_bytes()
+}
+
+fn build_image_request(
+    job_id: &str,
+    source_path: &Path,
+    source_format: Option<ImageFormat>,
+    target_format: ImageFormat,
+    output_dir: Option<&Path>,
+    options: ImageConversionOptions,
+) -> ImageJobRequest {
+    ImageJobRequest {
+        job_id: job_id.to_string(),
+        input: InputSource::from_path(source_path),
+        source_format,
+        target_format,
+        output_dir: output_dir.map(Path::to_path_buf),
+        options,
+    }
+}
+
+struct GatedDocumentReader {
+    started: Arc<(Mutex<usize>, Condvar)>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl DocumentReader for GatedDocumentReader {
+    fn format(&self) -> DocFormat {
+        DocFormat::Txt
+    }
+
+    fn read(
+        &self,
+        input: &mut dyn ReadSeek,
+        ctx: &ConversionContext<'_>,
+    ) -> ToolkitResult<DocumentIR> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock doc started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        {
+            let (lock, condvar) = &*self.gate;
+            let mut open = lock.lock().expect("lock doc gate");
+            while !*open {
+                ctx.cancel.check()?;
+                let (next, _) = condvar
+                    .wait_timeout(open, Duration::from_millis(25))
+                    .expect("wait doc gate");
+                open = next;
+            }
+        }
+        let mut text = String::new();
+        input.read_to_string(&mut text)?;
+        Ok(DocumentIR {
+            meta: DocumentMeta::default(),
+            blocks: vec![Block::Paragraph(vec![Inline::plain(text)])],
+        })
+    }
+}
+
+struct SlowCancellableImageReader {
+    started: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ImageReader for SlowCancellableImageReader {
+    fn format(&self) -> ImageFormat {
+        ImageFormat::Png
+    }
+
+    fn read(
+        &self,
+        _input: &mut dyn ReadSeek,
+        ctx: &ImageConversionContext<'_>,
+    ) -> ToolkitResult<DecodedImage> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock image started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        fs::write(ctx.staging_dir.file_path("partial-img.work"), b"working")?;
+        for _ in 0..400 {
+            ctx.cancel.check()?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(DecodedImage::new(
+            image::DynamicImage::new_rgba8(2, 2),
+            ImageFormat::Png,
+        ))
+    }
+}
+
+struct SimpleWebpStubWriter;
+
+impl ImageWriter for SimpleWebpStubWriter {
+    fn format(&self) -> ImageFormat {
+        ImageFormat::Webp
+    }
+
+    fn write(
+        &self,
+        _image: &DecodedImage,
+        output: &mut dyn Write,
+        _ctx: &ImageConversionContext<'_>,
+    ) -> ToolkitResult<()> {
+        output.write_all(b"stub-webp")?;
+        Ok(())
+    }
+}
+
+#[test]
+fn resource_profile_exposes_platform_image_safety_limits() {
+    let desktop = PlatformResourceProfile::desktop();
+    assert_eq!(desktop.image_safety_limits(), ImageSafetyLimits::desktop());
+
+    let mobile = PlatformResourceProfile::mobile();
+    assert_eq!(mobile.image_safety_limits(), ImageSafetyLimits::mobile());
+
+    let custom_limits = ImageSafetyLimits {
+        max_dimension: 2048,
+        max_pixels: 4_000_000,
+        max_decoded_bytes: 32 * 1024 * 1024,
+        max_svg_xml_bytes: 2 * 1024 * 1024,
+    };
+    let custom = PlatformResourceProfile::custom(2, 32 * 1024).with_image_safety_limits(custom_limits);
+    assert_eq!(custom.image_safety_limits(), custom_limits);
+}
+
+#[test]
+fn inspect_local_image_paths_probes_magic_bytes_and_dimensions() {
+    let work = TestDir::new("inspect-images");
+
+    let renamed_png = work.path().join("disguised.jpg");
+    fs::write(&renamed_png, build_png_bytes(32, 20)).expect("write png");
+
+    let svg_file = work.path().join("badge.svg");
+    fs::write(&svg_file, build_svg_bytes(120, 80)).expect("write svg");
+
+    let text_file = work.path().join("notes.txt");
+    fs::write(&text_file, b"plain text, not an image").expect("write txt");
+
+    let folder = work.path().join("folder");
+    fs::create_dir_all(&folder).expect("create dir");
+
+    let missing = work.path().join("missing.png");
+
+    let results = inspect_local_image_paths(&[
+        renamed_png.to_string_lossy().into_owned(),
+        svg_file.to_string_lossy().into_owned(),
+        text_file.to_string_lossy().into_owned(),
+        folder.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(results.len(), 5);
+
+    assert!(results[0].supported);
+    assert_eq!(results[0].detected_format, Some(ImageFormat::Png));
+    assert_eq!(results[0].source_role, Some(FormatRole::TwoWay));
+    assert_eq!(results[0].default_target, Some(ImageFormat::Webp));
+    assert_eq!(results[0].width, Some(32));
+    assert_eq!(results[0].height, Some(20));
+    assert!(!results[0].is_directory);
+    assert_eq!(results[0].error, None);
+
+    assert!(results[1].supported);
+    assert_eq!(results[1].detected_format, Some(ImageFormat::Svg));
+    assert_eq!(results[1].source_role, Some(FormatRole::InputOnly));
+    assert_eq!(results[1].default_target, Some(ImageFormat::Png));
+    assert_eq!(results[1].width, Some(120));
+    assert_eq!(results[1].height, Some(80));
+    assert_eq!(results[1].error, None);
+
+    assert!(!results[2].supported);
+    assert!(!results[2].is_directory);
+    assert_eq!(results[2].detected_format, None);
+    assert_eq!(results[2].width, None);
+    assert_eq!(results[2].height, None);
+    assert!(results[2].error.is_some());
+
+    assert!(!results[3].supported);
+    assert!(results[3].is_directory);
+    assert_eq!(results[3].size_bytes, None);
+    assert!(results[3].error.is_some());
+
+    assert!(!results[4].supported);
+    assert!(!results[4].is_directory);
+    assert_eq!(results[4].size_bytes, None);
+    assert!(results[4].error.is_some());
+}
+
+#[test]
+fn scheduler_runs_mixed_document_and_image_batches_with_collision_safety() {
+    let work = TestDir::new("mixed-doc-image");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let md_path = work.path().join("notes.md");
+    let md_bytes = b"# Mixed Queue\n\nDocument and image jobs share workers.\n";
+    fs::write(&md_path, md_bytes).expect("write md");
+
+    let html_path = work.path().join("page.html");
+    let html_bytes = b"<!DOCTYPE html><html><body><h1>Title</h1><p>Body</p></body></html>";
+    fs::write(&html_path, html_bytes).expect("write html");
+
+    let logo_png_path = work.path().join("logo.png");
+    let logo_png_bytes = build_png_bytes(48, 32);
+    fs::write(&logo_png_path, &logo_png_bytes).expect("write logo.png");
+
+    let logo_svg_path = work.path().join("logo.svg");
+    let logo_svg_bytes = build_svg_bytes(64, 64);
+    fs::write(&logo_svg_path, &logo_svg_bytes).expect("write logo.svg");
+
+    let auto_png_path = work.path().join("photo.bin");
+    let auto_png_bytes = build_png_bytes(80, 40);
+    fs::write(&auto_png_path, &auto_png_bytes).expect("write photo.bin");
+
+    let scheduler = JobScheduler::with_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        PlatformResourceProfile::custom(4, 64 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, callback) = make_event_collector();
+    let doc_ids = scheduler.submit_batch(
+        vec![
+            build_request("doc-md-txt", &md_path, Some(DocFormat::Md), DocFormat::Txt, Some(&output_dir)),
+            build_request("doc-html-md", &html_path, Some(DocFormat::Html), DocFormat::Md, Some(&output_dir)),
+        ],
+        callback,
+    );
+    let callback_img = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+    let img_ids = scheduler.submit_image_batch(
+        vec![
+            build_image_request(
+                "img-logo-png",
+                &logo_png_path,
+                Some(ImageFormat::Png),
+                ImageFormat::Webp,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "img-logo-svg",
+                &logo_svg_path,
+                Some(ImageFormat::Svg),
+                ImageFormat::Webp,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "img-auto-jpg",
+                &auto_png_path,
+                None,
+                ImageFormat::Jpg,
+                Some(&output_dir),
+                ImageConversionOptions {
+                    quality: 80,
+                    resize: ImageResizeSpec::FitWithin {
+                        max_width: Some(40),
+                        max_height: Some(40),
+                        do_not_upscale: true,
+                    },
+                    ..ImageConversionOptions::default()
+                },
+            ),
+        ],
+        callback_img,
+    );
+
+    assert_eq!(doc_ids.len(), 2);
+    assert_eq!(img_ids.len(), 3);
+
+    let captured = wait_for_terminal_events(&events, 5, Duration::from_secs(30));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for job_id in doc_ids.iter().chain(img_ids.iter()) {
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Queued { job_id: id } if id == job_id)),
+            "missing Queued for {job_id}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Running { job_id: id, .. } if id == job_id)),
+            "missing Running for {job_id}"
+        );
+        let completed = captured.iter().find_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id: id,
+                output_path,
+                output_size,
+            } if id == job_id => Some((output_path, *output_size)),
+            _ => None,
+        });
+        let (output_path, output_size) =
+            completed.unwrap_or_else(|| panic!("missing Completed for {job_id}: {captured:?}"));
+        assert!(output_path.exists());
+        assert_eq!(fs::metadata(output_path).expect("meta").len(), output_size);
+        assert!(output_size > 0);
+    }
+
+    let mut logo_outputs: Vec<PathBuf> = captured
+        .iter()
+        .filter_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "img-logo-png" || job_id == "img-logo-svg" => Some(output_path.clone()),
+            _ => None,
+        })
+        .collect();
+    logo_outputs.sort();
+    assert_eq!(
+        logo_outputs,
+        vec![
+            output_dir.join("logo (1).webp"),
+            output_dir.join("logo.webp"),
+        ]
+    );
+    for path in &logo_outputs {
+        let bytes = fs::read(path).expect("read webp output");
+        assert_eq!(
+            detect_image_format_from_bytes(&bytes, path.file_name().and_then(|s| s.to_str())),
+            Some(ImageFormat::Webp)
+        );
+    }
+
+    let jpg_output = captured
+        .iter()
+        .find_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "img-auto-jpg" => Some(output_path.clone()),
+            _ => None,
+        })
+        .expect("img-auto-jpg output");
+    let jpg_bytes = fs::read(&jpg_output).expect("read jpg output");
+    let jpg_meta = probe_image_header_from_bytes(&jpg_bytes, None).expect("probe jpg");
+    assert_eq!(jpg_meta.format, ImageFormat::Jpg);
+    assert_eq!(jpg_meta.width, Some(40));
+    assert_eq!(jpg_meta.height, Some(20));
+
+    // Confirm no input mutation, no temp leftovers, and empty staging root.
+    assert_eq!(fs::read(&md_path).expect("read md"), md_bytes);
+    assert_eq!(fs::read(&html_path).expect("read html"), html_bytes);
+    assert_eq!(fs::read(&logo_png_path).expect("read logo.png"), logo_png_bytes);
+    assert_eq!(fs::read(&logo_svg_path).expect("read logo.svg"), logo_svg_bytes);
+    assert_eq!(fs::read(&auto_png_path).expect("read photo.bin"), auto_png_bytes);
+
+    let leftover_tmps = fs::read_dir(&output_dir)
+        .expect("read out dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_cancel_jobs_is_scoped_and_preserves_other_domain_jobs() {
+    let work = TestDir::new("scoped-cancel");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let doc_input_1 = work.path().join("d1.txt");
+    let doc_input_2 = work.path().join("d2.txt");
+    fs::write(&doc_input_1, b"doc one").expect("write d1");
+    fs::write(&doc_input_2, b"doc two").expect("write d2");
+
+    let img_input_1 = work.path().join("i1.png");
+    let img_input_2 = work.path().join("i2.png");
+    fs::write(&img_input_1, b"img one").expect("write i1");
+    fs::write(&img_input_2, b"img two").expect("write i2");
+
+    let doc_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let img_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let doc_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut doc_registry = ConverterRegistry::new();
+    doc_registry.register_reader(Arc::new(GatedDocumentReader {
+        started: Arc::clone(&doc_started),
+        gate: Arc::clone(&doc_gate),
+    }));
+    doc_registry
+        .register_writer(Arc::new(SimpleMdWriter))
+        .expect("register md writer");
+
+    let mut img_registry = ImageConverterRegistry::new();
+    img_registry.register_reader(Arc::new(SlowCancellableImageReader {
+        started: Arc::clone(&img_started),
+    }));
+    img_registry
+        .register_writer(Arc::new(SimpleWebpStubWriter))
+        .expect("register webp stub writer");
+
+    let scheduler = JobScheduler::with_registries(
+        Arc::new(doc_registry),
+        Arc::new(img_registry),
+        PlatformResourceProfile::custom(2, 16 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, doc_cb) = make_event_collector();
+    let img_cb = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    // Start one running doc job and one running image job.
+    scheduler.submit_batch(
+        vec![build_request("doc-1", &doc_input_1, Some(DocFormat::Txt), DocFormat::Md, Some(&output_dir))],
+        doc_cb,
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-1",
+            &img_input_1,
+            Some(ImageFormat::Png),
+            ImageFormat::Webp,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        img_cb,
+    );
+
+    // Wait until both worker threads have picked up doc-1 and img-1.
+    {
+        let (lock, condvar) = &*doc_started;
+        let mut count = lock.lock().expect("lock doc started");
+        while *count < 1 {
+            let (next, _) = condvar
+                .wait_timeout(count, Duration::from_secs(5))
+                .expect("wait doc start");
+            count = next;
+        }
+    }
+    {
+        let (lock, condvar) = &*img_started;
+        let mut count = lock.lock().expect("lock img started");
+        while *count < 1 {
+            let (next, _) = condvar
+                .wait_timeout(count, Duration::from_secs(5))
+                .expect("wait img start");
+            count = next;
+        }
+    }
+
+    // Queue one pending doc job and one pending image job behind the two running jobs.
+    let doc_cb2 = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+    let img_cb2 = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+    scheduler.submit_batch(
+        vec![build_request("doc-2", &doc_input_2, Some(DocFormat::Txt), DocFormat::Md, Some(&output_dir))],
+        doc_cb2,
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-2",
+            &img_input_2,
+            Some(ImageFormat::Png),
+            ImageFormat::Webp,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        img_cb2,
+    );
+
+    let canceled = scheduler.cancel_jobs(&[
+        "img-1".to_string(),
+        "img-2".to_string(),
+        "img-2".to_string(),
+        "missing".to_string(),
+    ]);
+    assert_eq!(canceled, 2);
+
+    // Release document gate so doc-1 and doc-2 finish uninterrupted.
+    {
+        let (lock, condvar) = &*doc_gate;
+        *lock.lock().expect("lock doc gate") = true;
+        condvar.notify_all();
+    }
+
+    let captured = wait_for_terminal_events(&events, 4, Duration::from_secs(10));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for img_id in ["img-1", "img-2"] {
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Canceled { job_id } if job_id == img_id)),
+            "expected {img_id} canceled: {captured:?}"
+        );
+    }
+    for doc_id in ["doc-1", "doc-2"] {
+        let output_path = captured
+            .iter()
+            .find_map(|e| match e {
+                JobProgressEvent::Completed {
+                    job_id,
+                    output_path,
+                    ..
+                } if job_id == doc_id => Some(output_path),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected {doc_id} completed: {captured:?}"));
+        assert!(output_path.exists());
+    }
+
+    assert!(!output_dir.join("i1.webp").exists());
+    assert!(!output_dir.join("i2.webp").exists());
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_classifies_image_errors_and_enforces_profile_safety_limits() {
+    let work = TestDir::new("image-errors");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let small_png = work.path().join("small.png");
+    fs::write(&small_png, build_png_bytes(12, 12)).expect("write small png");
+
+    let large_png = work.path().join("large.png");
+    fs::write(&large_png, build_png_bytes(32, 32)).expect("write large png");
+
+    let corrupt_png = work.path().join("corrupt.png");
+    fs::write(
+        &corrupt_png,
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00],
+    )
+    .expect("write corrupt png");
+
+    let unknown_txt = work.path().join("unknown.txt");
+    fs::write(&unknown_txt, b"definitely not an image").expect("write unknown txt");
+
+    let tight_limits = ImageSafetyLimits {
+        max_dimension: 16,
+        max_pixels: 256,
+        max_decoded_bytes: 1024 * 1024,
+        max_svg_xml_bytes: 1024 * 1024,
+    };
+    let profile = PlatformResourceProfile::custom(2, 64 * 1024)
+        .with_image_safety_limits(tight_limits);
+    let scheduler = JobScheduler::with_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        profile,
+        staging_root.clone(),
+    );
+
+    let (events, callback) = make_event_collector();
+    scheduler.submit_image_batch(
+        vec![
+            build_image_request(
+                "ok-small",
+                &small_png,
+                Some(ImageFormat::Png),
+                ImageFormat::Webp,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "err-dim",
+                &large_png,
+                Some(ImageFormat::Png),
+                ImageFormat::Webp,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "err-malformed",
+                &corrupt_png,
+                Some(ImageFormat::Png),
+                ImageFormat::Webp,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "err-unknown",
+                &unknown_txt,
+                None,
+                ImageFormat::Png,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+            build_image_request(
+                "err-heic-target",
+                &small_png,
+                Some(ImageFormat::Png),
+                ImageFormat::Heic,
+                Some(&output_dir),
+                ImageConversionOptions::default(),
+            ),
+        ],
+        callback,
+    );
+
+    let captured = wait_for_terminal_events(&events, 5, Duration::from_secs(15));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Completed { job_id, output_size, .. }
+            if job_id == "ok-small" && *output_size > 0
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-dim" && *error_code == JobErrorCode::ImageDimensionsTooLarge
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-malformed" && *error_code == JobErrorCode::MalformedImage
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-unknown" && *error_code == JobErrorCode::UnsupportedFormat
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-heic-target" && *error_code == JobErrorCode::UnsupportedConversion
+    )));
+
+    let (feature_code, feature_msg) = classify_error(&ToolkitError::UnsupportedImageFeature {
+        format: ImageFormat::Heic,
+        reason: "image sequence track".to_string(),
+    });
+    assert_eq!(feature_code, JobErrorCode::UnsupportedImageFeature);
+    assert!(feature_msg.contains("HEIC"));
+
+    let (dim_code, dim_msg) = classify_error(&ToolkitError::ImageDimensionsTooLarge {
+        width: 20_000,
+        height: 20_000,
+        max_dimension: 16_384,
+        max_pixels: 100_000_000,
+    });
+    assert_eq!(dim_code, JobErrorCode::ImageDimensionsTooLarge);
+    assert!(dim_msg.contains("100 MP"));
+
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
 }

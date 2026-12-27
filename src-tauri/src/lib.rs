@@ -5,12 +5,14 @@ use serde::Deserialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_opener::OpenerExt;
-use toolkit_core::engines::{ConversionOptions, ConverterRegistry};
-use toolkit_core::formats::{CapabilityMatrix, DocFormat};
+use toolkit_core::engines::{
+    ConversionOptions, ConverterRegistry, ImageConversionOptions, ImageConverterRegistry,
+};
+use toolkit_core::formats::{CapabilityMatrix, DocFormat, ImageCapabilityMatrix, ImageFormat};
 use toolkit_core::io::{default_staging_root, sweep_orphaned_staging_dirs, InputSource};
 use toolkit_core::jobs::{
-    inspect_local_paths, FileInspection, JobProgressEvent, JobRequest, JobScheduler,
-    PlatformResourceProfile,
+    inspect_local_image_paths, inspect_local_paths, FileInspection, ImageFileInspection,
+    ImageJobRequest, JobProgressEvent, JobRequest, JobScheduler, PlatformResourceProfile,
 };
 
 struct AppState {
@@ -29,9 +31,26 @@ struct BatchConversionRequest {
     options: ConversionOptions,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageBatchConversionRequest {
+    job_id: String,
+    source_path: String,
+    source_format: Option<ImageFormat>,
+    target_format: ImageFormat,
+    output_dir: Option<String>,
+    #[serde(default)]
+    options: ImageConversionOptions,
+}
+
 #[tauri::command]
 fn get_conversion_matrix() -> CapabilityMatrix {
     CapabilityMatrix::default()
+}
+
+#[tauri::command]
+fn get_image_conversion_matrix() -> ImageCapabilityMatrix {
+    ImageCapabilityMatrix::default()
 }
 
 #[tauri::command]
@@ -39,6 +58,13 @@ async fn inspect_files(paths: Vec<String>) -> Result<Vec<FileInspection>, String
     tauri::async_runtime::spawn_blocking(move || inspect_local_paths(&paths))
         .await
         .map_err(|err| format!("Failed to inspect files: {err}"))
+}
+
+#[tauri::command]
+async fn inspect_image_files(paths: Vec<String>) -> Result<Vec<ImageFileInspection>, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_local_image_paths(&paths))
+        .await
+        .map_err(|err| format!("Failed to inspect image files: {err}"))
 }
 
 #[tauri::command]
@@ -70,8 +96,41 @@ fn start_batch_conversion(
 }
 
 #[tauri::command]
+fn start_image_batch_conversion(
+    state: State<'_, AppState>,
+    requests: Vec<ImageBatchConversionRequest>,
+    on_progress: Channel<JobProgressEvent>,
+) -> Result<Vec<String>, String> {
+    let job_requests: Vec<ImageJobRequest> = requests
+        .into_iter()
+        .map(|req| ImageJobRequest {
+            job_id: req.job_id,
+            input: InputSource::from_path(req.source_path),
+            source_format: req.source_format,
+            target_format: req.target_format,
+            output_dir: req
+                .output_dir
+                .filter(|dir| !dir.trim().is_empty())
+                .map(PathBuf::from),
+            options: req.options,
+        })
+        .collect();
+
+    let job_ids = state.scheduler.submit_image_batch(job_requests, move |event| {
+        let _ = on_progress.send(event);
+    });
+
+    Ok(job_ids)
+}
+
+#[tauri::command]
 fn cancel_job(state: State<'_, AppState>, job_id: String) -> bool {
     state.scheduler.cancel_job(&job_id)
+}
+
+#[tauri::command]
+fn cancel_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> usize {
+    state.scheduler.cancel_jobs(&job_ids)
 }
 
 #[tauri::command]
@@ -111,9 +170,11 @@ pub fn run() {
             }
 
             let registry = Arc::new(ConverterRegistry::with_builtin_engines());
+            let image_registry = Arc::new(ImageConverterRegistry::with_builtin_engines());
             let profile = PlatformResourceProfile::for_current_platform();
-            let scheduler = Arc::new(JobScheduler::with_staging_root(
+            let scheduler = Arc::new(JobScheduler::with_registries(
                 registry,
+                image_registry,
                 profile,
                 staging_root,
             ));
@@ -123,9 +184,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_conversion_matrix,
+            get_image_conversion_matrix,
             inspect_files,
+            inspect_image_files,
             start_batch_conversion,
+            start_image_batch_conversion,
             cancel_job,
+            cancel_jobs,
             cancel_all_jobs,
             reveal_in_folder
         ])
@@ -263,5 +328,188 @@ mod tests {
         .expect("serialize canceled");
         assert_eq!(canceled.get("kind").and_then(|v| v.as_str()), Some("canceled"));
         assert_eq!(canceled.get("jobId").and_then(|v| v.as_str()), Some("j-3"));
+    }
+
+    #[test]
+    fn image_conversion_matrix_serializes_with_expected_camel_case_schema() {
+        let matrix = get_image_conversion_matrix();
+        let value = serde_json::to_value(&matrix).expect("serialize ImageCapabilityMatrix");
+
+        let formats = value
+            .get("formats")
+            .and_then(|v| v.as_array())
+            .expect("formats array");
+        assert_eq!(formats.len(), 10);
+
+        let png = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("png"))
+            .expect("png format");
+        assert!(png.get("displayName").is_some());
+        assert!(png.get("primaryExtension").is_some());
+        assert_eq!(png.get("isOutputSupported").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            png.get("supportsLossyQuality").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(png.get("supportsAlpha").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(png.get("defaultTarget").and_then(|v| v.as_str()), Some("webp"));
+        assert_eq!(png.get("role").and_then(|v| v.as_str()), Some("two_way"));
+
+        let heic = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("heic"))
+            .expect("heic format");
+        assert_eq!(heic.get("role").and_then(|v| v.as_str()), Some("input_only"));
+        assert_eq!(
+            heic.get("isOutputSupported").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let pairs = value
+            .get("pairs")
+            .and_then(|v| v.as_array())
+            .expect("pairs array");
+        assert_eq!(pairs.len(), 72);
+
+        let first_pair = pairs.first().expect("first pair");
+        assert!(first_pair.get("sourceFormat").is_some());
+        assert!(first_pair.get("targetFormat").is_some());
+        assert!(first_pair.get("sourceRole").is_some());
+        assert!(first_pair.get("engineTier").is_some());
+        assert!(first_pair.get("configurableOptions").is_some());
+        assert_eq!(
+            first_pair.get("engineTier").and_then(|v| v.as_str()),
+            Some("embedded")
+        );
+    }
+
+    #[test]
+    fn image_file_inspection_serializes_with_expected_camel_case_schema() {
+        let inspection = ImageFileInspection {
+            path: "D:\\images\\photo.heic".to_string(),
+            name: "photo.heic".to_string(),
+            parent_dir: Some("D:\\images".to_string()),
+            size_bytes: Some(2_048_000),
+            detected_format: Some(ImageFormat::Heic),
+            source_role: Some(FormatRole::InputOnly),
+            default_target: Some(ImageFormat::Jpg),
+            width: Some(4032),
+            height: Some(3024),
+            supported: true,
+            is_directory: false,
+            error: None,
+        };
+        let value = serde_json::to_value(&inspection).expect("serialize ImageFileInspection");
+        assert_eq!(value.get("parentDir").and_then(|v| v.as_str()), Some("D:\\images"));
+        assert_eq!(value.get("sizeBytes").and_then(|v| v.as_u64()), Some(2_048_000));
+        assert_eq!(
+            value.get("detectedFormat").and_then(|v| v.as_str()),
+            Some("heic")
+        );
+        assert_eq!(
+            value.get("sourceRole").and_then(|v| v.as_str()),
+            Some("input_only")
+        );
+        assert_eq!(
+            value.get("defaultTarget").and_then(|v| v.as_str()),
+            Some("jpg")
+        );
+        assert_eq!(value.get("width").and_then(|v| v.as_u64()), Some(4032));
+        assert_eq!(value.get("height").and_then(|v| v.as_u64()), Some(3024));
+        assert_eq!(value.get("isDirectory").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn image_batch_conversion_request_deserializes_camel_case_with_defaults() {
+        use toolkit_core::engines::image::DEFAULT_QUALITY;
+        use toolkit_core::engines::{ImageResizeSpec, RgbColor};
+
+        let full_json = r#"{
+            "jobId": "img-1",
+            "sourcePath": "D:\\images\\logo.png",
+            "sourceFormat": "png",
+            "targetFormat": "jpg",
+            "outputDir": "D:\\out",
+            "options": {
+                "quality": 75,
+                "resize": {
+                    "mode": "fit_within",
+                    "maxWidth": 1200,
+                    "maxHeight": 800,
+                    "doNotUpscale": true
+                },
+                "background": { "r": 0, "g": 0, "b": 0 },
+                "stripMetadata": false,
+                "icoMultiSize": false
+            }
+        }"#;
+        let full: ImageBatchConversionRequest =
+            serde_json::from_str(full_json).expect("deserialize full request");
+        assert_eq!(full.job_id, "img-1");
+        assert_eq!(full.source_format, Some(ImageFormat::Png));
+        assert_eq!(full.target_format, ImageFormat::Jpg);
+        assert_eq!(full.output_dir.as_deref(), Some("D:\\out"));
+        assert_eq!(full.options.quality, 75);
+        assert_eq!(
+            full.options.resize,
+            ImageResizeSpec::FitWithin {
+                max_width: Some(1200),
+                max_height: Some(800),
+                do_not_upscale: true,
+            }
+        );
+        assert_eq!(full.options.background, RgbColor::BLACK);
+        assert!(!full.options.strip_metadata);
+        assert!(!full.options.ico_multi_size);
+
+        let partial_json = r#"{
+            "jobId": "img-2",
+            "sourcePath": "D:\\images\\icon.svg",
+            "targetFormat": "png",
+            "options": {
+                "stripMetadata": true
+            }
+        }"#;
+        let partial: ImageBatchConversionRequest =
+            serde_json::from_str(partial_json).expect("deserialize partial request");
+        assert_eq!(partial.source_format, None);
+        assert_eq!(partial.output_dir, None);
+        assert_eq!(partial.options.quality, DEFAULT_QUALITY);
+        assert_eq!(partial.options.resize, ImageResizeSpec::Original);
+        assert_eq!(partial.options.background, RgbColor::WHITE);
+        assert!(partial.options.strip_metadata);
+        assert!(partial.options.ico_multi_size);
+
+        let minimal_json = r#"{
+            "jobId": "img-3",
+            "sourcePath": "D:\\images\\shot.heic",
+            "targetFormat": "webp"
+        }"#;
+        let minimal: ImageBatchConversionRequest =
+            serde_json::from_str(minimal_json).expect("deserialize minimal request");
+        assert_eq!(minimal.options, ImageConversionOptions::default());
+    }
+
+    #[test]
+    fn image_job_error_codes_serialize_as_snake_case() {
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::ImageDimensionsTooLarge)
+                .expect("serialize ImageDimensionsTooLarge")
+                .as_str(),
+            Some("image_dimensions_too_large")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::MalformedImage)
+                .expect("serialize MalformedImage")
+                .as_str(),
+            Some("malformed_image")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::UnsupportedImageFeature)
+                .expect("serialize UnsupportedImageFeature")
+                .as_str(),
+            Some("unsupported_image_feature")
+        );
     }
 }

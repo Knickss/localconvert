@@ -29,7 +29,7 @@
 | **Phase 1** | Image Format Registry, Magic-Byte Sniffing, Header Dimension Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Core Raster Pipeline, EXIF Auto-Orientation, Resizing & Multi-Size `ICO` Engine (`PNG`, `JPG`, `WEBP`, `GIF`, `BMP`, `TIFF`, `ICO`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
+| **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 6** | End-to-End Stress Hardening, `README.md` Update & `v0.2.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
@@ -233,14 +233,14 @@ Complete all **10 image formats (`72` conversion pairs)** in `crates/toolkit-cor
 Wire `ImageConverterRegistry` into `toolkit-core::jobs::JobScheduler` and expose Zero-Byte Tauri v2 IPC commands in `src-tauri`, sharing one platform-bounded worker pool and output-path reservation table across both `Documents` and `Images` without breaking any existing Document IPC contracts.
 
 ### Implementation Tasks
-- [ ] **Extend `toolkit-core::jobs` for Unified Document + Image Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
+- [x] **Extend `toolkit-core::jobs` for Unified Document + Image Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
   - Add `ImageFileInspection` (`path`, `name`, `parent_dir`, `size_bytes`, `detected_format: Option<ImageFormat>`, `source_role: Option<FormatRole>`, `default_target: Option<ImageFormat>`, `width: Option<u32>`, `height: Option<u32>`, `supported: bool`, `is_directory: bool`, `error: Option<String>`) and `inspect_local_image_path` / `inspect_local_image_paths` (using `detect_image_format_from_path` + `probe_image_header` so dimensions are returned in `< 1 ms` with zero pixel decoding).
   - Add `ImageJobRequest` (`job_id`, `input: InputSource`, `source_format: Option<ImageFormat>`, `target_format: ImageFormat`, `output_dir: Option<PathBuf>`, `options: ImageConversionOptions`).
   - Extend `JobErrorCode` with image error codes (`image_dimensions_too_large`, `malformed_image`, `unsupported_image_feature`, reusing `unsupported_format`, `unsupported_conversion`, `io_error`, `internal_error`) and update `classify_error` with clear, human-friendly messages.
   - Upgrade `JobScheduler` internally to hold both `Arc<ConverterRegistry>` and `Arc<ImageConverterRegistry>` (keeping `JobScheduler::new` / `with_staging_root` backward-compatible by defaulting `ImageConverterRegistry::with_builtin_engines()`, plus `with_registries(...)` constructor) and dispatch queued payloads (`QueuedPayload::Document(JobRequest)` | `QueuedPayload::Image(ImageJobRequest)`) across the **same worker threads**, **same `TempJobDir` staging lifecycle**, **same atomic `commit_staged_file_atomically` pipeline**, and **same `reserved_outputs` collision guard**.
   - Pass platform-appropriate `ImageSafetyLimits` derived from `PlatformResourceProfile` (`desktop()` vs `mobile()`) into `ImageConversionContext`.
   - Add `JobScheduler::cancel_jobs(&self, job_ids: &[String]) -> usize` alongside `cancel_job` and `cancel_all` so the frontend can cancel all jobs belonging to a single tab (`Documents` or `Images`) without aborting jobs running in the other tab!
-- [ ] **Expose Zero-Byte Image Tauri v2 Commands (`src-tauri/src/lib.rs`):**
+- [x] **Expose Zero-Byte Image Tauri v2 Commands (`src-tauri/src/lib.rs`):**
   - Keep all existing Document Tauri commands (`get_conversion_matrix`, `inspect_files`, `start_batch_conversion`, `cancel_job`, `cancel_all_jobs`, `reveal_in_folder`) 100% intact with identical JSON schemas.
   - Register new commands in `tauri::generate_handler![...]`:
     - `get_image_conversion_matrix() -> ImageCapabilityMatrix`
