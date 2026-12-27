@@ -53,18 +53,18 @@ impl RgbColor {
 
     pub fn from_hex(raw: &str) -> Option<Self> {
         let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-        match hex.len() {
+        let bytes = hex.as_bytes();
+        match bytes.len() {
             3 => {
-                let bytes = hex.as_bytes();
                 let r = parse_hex_nibble(bytes[0])?;
                 let g = parse_hex_nibble(bytes[1])?;
                 let b = parse_hex_nibble(bytes[2])?;
                 Some(Self::new((r << 4) | r, (g << 4) | g, (b << 4) | b))
             }
             6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let r = (parse_hex_nibble(bytes[0])? << 4) | parse_hex_nibble(bytes[1])?;
+                let g = (parse_hex_nibble(bytes[2])? << 4) | parse_hex_nibble(bytes[3])?;
+                let b = (parse_hex_nibble(bytes[4])? << 4) | parse_hex_nibble(bytes[5])?;
                 Some(Self::new(r, g, b))
             }
             _ => None,
@@ -567,6 +567,10 @@ mod tests {
         assert_eq!(RgbColor::from_hex("000"), Some(RgbColor::BLACK));
         assert_eq!(RgbColor::from_hex("#12345"), None);
         assert_eq!(RgbColor::from_hex("#gggggg"), None);
+        assert_eq!(RgbColor::from_hex("€"), None);
+        assert_eq!(RgbColor::from_hex("€€"), None);
+        assert_eq!(RgbColor::from_hex("#€€"), None);
+        assert_eq!(RgbColor::from_hex("ééé"), None);
     }
 
     #[test]

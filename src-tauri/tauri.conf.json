@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LocalConvert",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.localconvert.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -32,8 +32,8 @@
     "publisher": "LocalConvert",
     "homepage": "https://github.com/Knickss/localconvert",
     "category": "Utility",
-    "shortDescription": "100% offline local document converter",
-    "longDescription": "LocalConvert is a strictly offline, native document file converter powered by Rust and Tauri v2. Convert PDF, DOCX, ODT, RTF, HTML, Markdown, TXT, LaTeX, DOC, DOCM, DOTX, and Apple Pages files locally with zero network requests.",
+    "shortDescription": "100% offline local document and image converter",
+    "longDescription": "LocalConvert is a strictly offline, native document and image file converter powered by Rust and Tauri v2. Convert 12 document formats (PDF, DOCX, ODT, RTF, HTML, Markdown, TXT, LaTeX, DOC, DOCM, DOTX, Apple Pages) and 10 image formats (PNG, JPG, WebP, AVIF, GIF, BMP, TIFF, ICO, HEIC, SVG) locally with zero network requests.",
     "license": "MIT",
     "icon": [
       "icons/32x32.png",

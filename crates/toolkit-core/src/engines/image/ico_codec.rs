@@ -260,7 +260,9 @@ fn validate_ico_directory_bounds<R: Read + Seek + ?Sized>(
         ]));
         if data_size == 0
             || data_offset < dir_end
-            || data_offset.checked_add(data_size).map_or(true, |end| end > rel_len)
+            || data_offset
+                .checked_add(data_size)
+                .is_none_or(|end| end > rel_len)
         {
             return Err(ToolkitError::MalformedImage {
                 format: ImageFormat::Ico,

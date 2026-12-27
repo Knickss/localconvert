@@ -3,7 +3,7 @@ name = "toolkit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform offline document conversion core for LocalConvert"
+description = "Cross-platform offline document and image conversion core for LocalConvert"
 
 [dependencies]
 base64 = "0.23"

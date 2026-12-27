@@ -31,7 +31,7 @@
 | **Phase 3** | Offline Vector `SVG` Rasterizer (Bundled Fonts) & Next-Gen Pure-Rust Codecs (`SVG`, `AVIF`, `HEIC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Unified Multi-Domain `JobScheduler` & Zero-Byte Image Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 5** | Sidebar Activation, Multi-Tab Queue Isolation & Images Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
-| **Phase 6** | End-to-End Stress Hardening, `README.md` Update & `v0.2.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
+| **Phase 6** | End-to-End Stress Hardening, `README.md` Update & `v0.2.0` Production Windows Build | Full Workspace & CI | `[x] Completed` |
 
 ---
 
@@ -303,20 +303,20 @@ Activate the **`Images`** navigation tab in the React frontend, ensure multi-tab
 Harden edge cases across the full Document + Image suite, update documentation and version metadata to **`v0.2.0`**, verify CI workflows, and compile the production Windows `.exe` and NSIS setup installer with updated `SHA256SUMS.txt`.
 
 ### Implementation Tasks
-- [ ] **End-to-End & Edge-Case Hardening Suite (`crates/toolkit-core/tests/`):**
+- [x] **End-to-End & Edge-Case Hardening Suite (`crates/toolkit-core/tests/`):**
   - Add cross-cutting stress & regression tests verifying:
     - Misnamed real-world downloads (e.g., `WEBP` bytes named `photo.jpg`, `PNG` bytes named `avatar.jpeg`, `AVIF` bytes named `banner.png`) inspect and convert based on true magic bytes rather than extension.
     - Non-destructive output safety when converting same-stem inputs simultaneously (`photo.heic` + `photo.png` both targeting `JPG` in the same folder produce `photo.jpg` and `photo (1).jpg` with zero overwrite and zero leftover `.localconvert-*.tmp` or staging folders).
     - Mid-conversion cooperative cancellation on heavy `AVIF` / `SVG` / `HEIC` / `4K` resize jobs aborts promptly and purges `TempJobDir` completely.
     - Truncated/corrupted headers for every one of the 10 image formats return clean `MalformedImage` errors without panicking (`unwrap()`/`expect()` audit across `crates/toolkit-core/src/engines/image/`).
-- [ ] **Bump Version to `0.2.0`:**
+- [x] **Bump Version to `0.2.0`:**
   - Update workspace version from `0.1.0` to `0.2.0` in root `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json` (updating `Cargo.lock` workspace member version cleanly via `cargo check`).
-- [ ] **Update Public `README.md` & CI Verification:**
+- [x] **Update Public `README.md` & CI Verification:**
   - Update `README.md` to reflect LocalConvert `v0.2.0` (**Offline Document & Image Converter**):
     - Update artifact filenames (`LocalConvert_0.2.0_x64-setup.exe`, `localconvert.exe`, `SHA256SUMS.txt`).
     - Add a concise **Supported Image Formats (v0.2 — 10 Formats, 72 Conversion Pairs)** section covering the 8 Core Two-Way formats (`PNG`, `JPG`, `WEBP`, `AVIF`, `GIF`, `BMP`, `TIFF`, `ICO`), 2 Input-Only formats (`HEIC`, `SVG`), and built-in offline resize, quality tuning, multi-size `.ico` generation, EXIF auto-orientation, and default EXIF/GPS metadata stripping.
   - Review `.github/workflows/ci.yml` and `.github/workflows/release.yml` to confirm `v0.2.0` builds and `aarch64-linux-android` checks require zero extra runner dependencies.
-- [ ] **Production Windows Release Build & Checksums *(Hold Git Tag/Push for User Approval)*:**
+- [x] **Production Windows Release Build & Checksums *(Hold Git Tag/Push for User Approval)*:**
   - Run `npm run tauri build` to produce optimized LTO `localconvert.exe` and NSIS `LocalConvert_0.2.0_x64-setup.exe` (note: if running inside an offline sandbox where NSIS cache is unavailable, run the final bundling command outside the sandbox only if needed).
   - Generate `SHA256SUMS.txt` for `LocalConvert_0.2.0_x64-setup.exe` and `localconvert.exe` and report exact binary sizes in `docs/ARCHITECTURE.md` (Living Agent Log).
   - **Git Safety (`AGENTS.md`):** Do **not** commit, tag `v0.2.0`, push, or run `gh release create` unless explicitly requested by the user.
