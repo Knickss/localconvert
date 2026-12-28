@@ -32,7 +32,7 @@
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
-| **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
+| **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
 | **Phase 8** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.4.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
 ---
@@ -415,16 +415,16 @@ Connect `VideoConverterRegistry` (all `9` formats, `48` pairs) to `toolkit-core:
 Activate the **`Video`** navigation tab in the React frontend (completing all 4 sidebar converter categories), preserve mounted 4-tab queue isolation and active-tab drag-and-drop routing across `Documents`, `Images`, `Audio`, and `Video`, and build the responsive, touch- and keyboard-accessible **Video Converter** workspace (`src/features/video/`) without modifying Rust crates or adding npm dependencies.
 
 ### Implementation Tasks
-- [ ] **TypeScript Types, Formatting Helpers, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
+- [x] **TypeScript Types, Formatting Helpers, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
   - Extend `JobErrorCode` in `src/lib/types/conversion.ts` with the new video error codes (`no_video_track`, `malformed_video`, `unsupported_video_codec`, `video_dimensions_too_large`, `video_duration_too_long`, `video_output_too_large`, `invalid_video_trim_range`).
   - Create `src/lib/types/video.ts` defining `VideoFormat` (`"mp4" | "mkv" | "webm" | "mov" | "avi" | "gif" | "ts" | "flv" | "3gp"`), `VideoFormatInfo`, `VideoConversionPair`, `VideoCapabilityMatrix`, `VideoQualityPreset` (`"auto" | "high" | "balanced" | "compact"`), `VideoResolutionPreset` (`"original" | "p1080" | "p720" | "p480" | "p360"`), `VideoTrimRange`, `VideoConversionOptions`, `VideoFileInspection`, and `VideoBatchConversionRequest` (strict TypeScript, zero `any`).
   - Create `src/lib/formats/video-helpers.ts` providing format lookup helpers, `parseTimestampToMs(input)` / `formatVideoDuration(durationMs)` (parsing `SS`, `MM:SS`, `HH:MM:SS`, and fractional `MM:SS.s` cleanly with validation), `formatVideoFps(fps)` (`30 fps`, `23.98 fps`, `60 fps`), and concise row metadata summary (`1920×1080 · 01:24 · 30 fps · H.264 · 24.6 MB`, gracefully handling animated GIF frame counts and silent clips).
   - Add `src/lib/ipc/video-capabilities.ts` (`loadVideoConversionMatrix` calling `get_video_conversion_matrix` in Tauri, with an accurate 9-format / 48-pair preview fallback matrix gated strictly behind `!isTauri()`) and `src/lib/ipc/video-conversion.ts` (`inspectVideoFiles`, `startVideoBatchConversion`).
   - Extend `src/lib/platform/bridge.ts` (`PlatformBridge`) with `PickedVideoDescriptor`, `VideoFileDropEvent`, `pickVideoFiles(allowedExtensions)`, and `subscribeVideoFileDrop(handler)` calling `inspectVideoFiles` natively and sharing the existing browser input/drop helpers—keeping all `@tauri-apps/*` imports strictly inside `bridge.ts` and `src/lib/ipc/*`.
-- [ ] **4-Tab Sidebar Activation & Mounted Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`):**
+- [x] **4-Tab Sidebar Activation & Mounted Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`):**
   - Set `{ id: "video", label: "Video", icon: Video, available: true }` in `AppSidebar.tsx` (all 4 categories `Documents`, `Images`, `Audio`, and `Video` are now active!).
   - Mount `<VideoPage isActive={activeCategory === "video"} />` alongside `<DocumentsPage />`, `<ImagesPage />`, and `<AudioPage />` inside `src/App.tsx` (using `hidden`, `aria-hidden`, and `className="hidden"` when inactive) so switching across all 4 tabs mid-conversion preserves queued rows and active IPC channels without unmounting.
-- [ ] **Build the Video Converter Feature Module (`src/features/video/`):**
+- [x] **Build the Video Converter Feature Module (`src/features/video/`):**
   - `use-video-queue.ts`: Manages queued video items (checking `file.supported === false` first so audio-only `.m4a`/`.webm` rejections surface actionable alerts immediately!), shared batch `VideoBatchOptionsState` (`quality: "auto"`, `resolution: "original"`, `fps: "original"`, `trimStartInput: ""`, `trimEndInput: ""`, `muteAudio: false`, `gifLoop: true`, `stripMetadata: true`), `"Set all to"` bulk target selector, trim validation before submission, active `jobId` tracking to ignore stale progress events after cancel/retry, and scoped `cancelJobs(ownActiveIds)` on `cancelAll`, `clearQueue`, and unmount.
   - `VideoOptionsPanel.tsx`: Clean, restrained collapsible inline settings bar (`border-b bg-muted/15`, adhering strictly to `AGENTS.md` UI guidelines—no nested rounded containers, no decorative gradients, `min-h-11` mobile touch targets, `aria-expanded` summary header such as `Smart remux · Original size · Strip tags`):
     - **Quality / Mode** `Select` (`Smart · Auto Remux`, `High Quality`, `Balanced`, `Compact · Smaller File`).

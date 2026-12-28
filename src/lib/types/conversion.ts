@@ -91,6 +91,13 @@ export type JobErrorCode =
   | "unsupported_audio_codec"
   | "audio_duration_too_long"
   | "audio_output_too_large"
+  | "no_video_track"
+  | "malformed_video"
+  | "unsupported_video_codec"
+  | "video_dimensions_too_large"
+  | "video_duration_too_long"
+  | "video_output_too_large"
+  | "invalid_video_trim_range"
   | "io_error"
   | "internal_error";
 
