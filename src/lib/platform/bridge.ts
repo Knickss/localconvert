@@ -2,8 +2,10 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getPathBasename, getPathParentDir } from "@/lib/formats/helpers";
+import { inspectAudioFiles } from "@/lib/ipc/audio-conversion";
 import { inspectFiles, revealInFolder } from "@/lib/ipc/conversion";
 import { inspectImageFiles } from "@/lib/ipc/image-conversion";
+import type { AudioFileInspection, AudioFormat } from "@/lib/types/audio";
 import type { DocFormat, FileInspection } from "@/lib/types/conversion";
 import type { ImageFileInspection, ImageFormat } from "@/lib/types/image";
 
@@ -31,6 +33,22 @@ export interface PickedImageDescriptor {
   inspectionError?: string | null;
 }
 
+export interface PickedAudioDescriptor {
+  path: string;
+  name: string;
+  sizeBytes: number | null;
+  parentDir: string | null;
+  isNativeHandle: boolean;
+  detectedFormat?: AudioFormat | null;
+  durationMs?: number | null;
+  sampleRateHz?: number | null;
+  channels?: number | null;
+  bitrateKbps?: number | null;
+  supported?: boolean;
+  isDirectory?: boolean;
+  inspectionError?: string | null;
+}
+
 export type FileDropEvent =
   | { type: "enter"; paths: string[] }
   | { type: "leave" }
@@ -40,6 +58,11 @@ export type ImageFileDropEvent =
   | { type: "enter"; paths: string[] }
   | { type: "leave" }
   | { type: "drop"; files: PickedImageDescriptor[] };
+
+export type AudioFileDropEvent =
+  | { type: "enter"; paths: string[] }
+  | { type: "leave" }
+  | { type: "drop"; files: PickedAudioDescriptor[] };
 
 type GenericDropEvent<T> =
   | { type: "enter"; paths: string[] }
@@ -56,12 +79,18 @@ export interface PlatformBridge {
   pickImageFiles: (
     allowedExtensions: string[],
   ) => Promise<PickedImageDescriptor[]>;
+  pickAudioFiles: (
+    allowedExtensions: string[],
+  ) => Promise<PickedAudioDescriptor[]>;
   pickOutputDirectory: (defaultPath?: string) => Promise<string | null>;
   subscribeFileDrop: (
     handler: (event: FileDropEvent) => void,
   ) => Promise<Unsubscribe>;
   subscribeImageFileDrop: (
     handler: (event: ImageFileDropEvent) => void,
+  ) => Promise<Unsubscribe>;
+  subscribeAudioFileDrop: (
+    handler: (event: AudioFileDropEvent) => void,
   ) => Promise<Unsubscribe>;
   revealOutputFile: (path: string) => Promise<boolean>;
 }
@@ -93,6 +122,26 @@ function descriptorFromImageInspection(
     detectedFormat: entry.detectedFormat,
     width: entry.width,
     height: entry.height,
+    isDirectory: entry.isDirectory,
+    inspectionError: entry.error,
+  };
+}
+
+function descriptorFromAudioInspection(
+  entry: AudioFileInspection,
+): PickedAudioDescriptor {
+  return {
+    path: entry.path,
+    name: entry.name || getPathBasename(entry.path),
+    sizeBytes: entry.sizeBytes,
+    parentDir: entry.parentDir ?? getPathParentDir(entry.path),
+    isNativeHandle: true,
+    detectedFormat: entry.detectedFormat,
+    durationMs: entry.durationMs,
+    sampleRateHz: entry.sampleRateHz,
+    channels: entry.channels,
+    bitrateKbps: entry.bitrateKbps,
+    supported: entry.supported,
     isDirectory: entry.isDirectory,
     inspectionError: entry.error,
   };
@@ -148,6 +197,34 @@ async function buildNativeImageDescriptors(
   }
 }
 
+async function buildNativeAudioDescriptors(
+  paths: string[],
+): Promise<PickedAudioDescriptor[]> {
+  if (paths.length === 0) {
+    return [];
+  }
+
+  try {
+    const inspected = await inspectAudioFiles(paths);
+    return inspected.map(descriptorFromAudioInspection);
+  } catch {
+    return paths.map((filePath) => ({
+      path: filePath,
+      name: getPathBasename(filePath),
+      sizeBytes: null,
+      parentDir: getPathParentDir(filePath),
+      isNativeHandle: true,
+      detectedFormat: undefined,
+      durationMs: null,
+      sampleRateHz: null,
+      channels: null,
+      bitrateKbps: null,
+      isDirectory: false,
+      inspectionError: null,
+    }));
+  }
+}
+
 function buildBrowserDescriptors(
   fileList: FileList | null,
 ): PickedFileDescriptor[] {
@@ -191,6 +268,33 @@ function buildBrowserImageDescriptors(
       isNativeHandle: false,
       width: null,
       height: null,
+    });
+  }
+  return descriptors;
+}
+
+function buildBrowserAudioDescriptors(
+  fileList: FileList | null,
+): PickedAudioDescriptor[] {
+  if (!fileList || fileList.length === 0) {
+    return [];
+  }
+  const descriptors: PickedAudioDescriptor[] = [];
+  for (let i = 0; i < fileList.length; i += 1) {
+    const file = fileList.item(i);
+    if (!file) {
+      continue;
+    }
+    descriptors.push({
+      path: file.name,
+      name: file.name,
+      sizeBytes: typeof file.size === "number" ? file.size : null,
+      parentDir: null,
+      isNativeHandle: false,
+      durationMs: null,
+      sampleRateHz: null,
+      channels: null,
+      bitrateKbps: null,
     });
   }
   return descriptors;
@@ -365,6 +469,34 @@ export async function pickImageFiles(
   return buildNativeImageDescriptors(paths);
 }
 
+export async function pickAudioFiles(
+  allowedExtensions: string[],
+): Promise<PickedAudioDescriptor[]> {
+  if (!isTauri()) {
+    return pickFilesViaBrowserInput(
+      allowedExtensions,
+      buildBrowserAudioDescriptors,
+    );
+  }
+
+  const selection = await open({
+    multiple: true,
+    directory: false,
+    title: "Select audio or video files",
+    filters:
+      allowedExtensions.length > 0
+        ? [{ name: "Supported Audio & Video", extensions: allowedExtensions }]
+        : undefined,
+  });
+
+  if (selection === null) {
+    return [];
+  }
+
+  const paths = Array.isArray(selection) ? selection : [selection];
+  return buildNativeAudioDescriptors(paths);
+}
+
 export async function pickOutputDirectory(
   defaultPath?: string,
 ): Promise<string | null> {
@@ -436,6 +568,33 @@ export async function subscribeImageFileDrop(
   return unlisten;
 }
 
+export async function subscribeAudioFileDrop(
+  handler: (event: AudioFileDropEvent) => void,
+): Promise<Unsubscribe> {
+  if (!isTauri()) {
+    return subscribeBrowserFileDrop(buildBrowserAudioDescriptors, handler);
+  }
+
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter") {
+      handler({ type: "enter", paths: payload.paths });
+      return;
+    }
+    if (payload.type === "leave") {
+      handler({ type: "leave" });
+      return;
+    }
+    if (payload.type === "drop") {
+      void buildNativeAudioDescriptors(payload.paths).then((files) => {
+        handler({ type: "drop", files });
+      });
+    }
+  });
+
+  return unlisten;
+}
+
 export async function revealOutputFile(path: string): Promise<boolean> {
   if (!isTauri()) {
     return false;
@@ -455,8 +614,10 @@ export const platformBridge: PlatformBridge = {
   },
   pickDocumentFiles,
   pickImageFiles,
+  pickAudioFiles,
   pickOutputDirectory,
   subscribeFileDrop,
   subscribeImageFileDrop,
+  subscribeAudioFileDrop,
   revealOutputFile,
 };

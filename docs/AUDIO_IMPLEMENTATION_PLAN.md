@@ -31,7 +31,7 @@
 | **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
-| **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
+| **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
 | **Phase 7** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.3.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
 ---
@@ -332,15 +332,15 @@ Connect `AudioConverterRegistry` (all 12 formats, 88 pairs) to `toolkit-core::jo
 Activate the **`Audio`** navigation tab in the React frontend, preserve isolated multi-tab queues and drag-and-drop routing across `Documents`, `Images`, and `Audio`, and build the responsive, touch- and keyboard-accessible **Audio Converter** workspace (`src/features/audio/`) without modifying Rust crates or adding npm packages.
 
 ### Implementation Tasks
-- [ ] **TypeScript Types, Formatting Helpers, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
+- [x] **TypeScript Types, Formatting Helpers, IPC Client & `PlatformBridge` Extension (`src/lib/`):**
   - Create `src/lib/types/audio.ts` defining `AudioFormat`, `AudioFormatInfo`, `AudioConversionPair`, `AudioCapabilityMatrix`, `AudioChannelMode`, `AudioBitDepth`, `AudioConversionOptions`, `AudioFileInspection`, and `AudioBatchConversionRequest` (strict TypeScript, zero `any`), and extend `JobErrorCode` in `src/lib/types/conversion.ts` with the 5 new audio error codes.
   - Create `src/lib/formats/audio-helpers.ts` providing format lookup helpers plus `formatAudioDuration(durationMs)` (`0:08`, `03:42`, `1:14:05`), `formatSampleRate(sampleRateHz)` (`44.1 kHz`, `48 kHz`), `formatChannels(channels)` (`Mono`, `Stereo`, `5.1ch`), and combined row metadata summary (`03:42 · 44.1 kHz · Stereo · 8.4 MB`).
   - Add `src/lib/ipc/audio-capabilities.ts` (`loadAudioConversionMatrix` calling `get_audio_conversion_matrix` in Tauri, with an accurate 12-format / 88-pair preview fallback matrix gated strictly behind `!isTauri()`) and `src/lib/ipc/audio-conversion.ts` (`inspectAudioFiles`, `startAudioBatchConversion`).
   - Extend `src/lib/platform/bridge.ts` (`PlatformBridge`) with `PickedAudioDescriptor`, `AudioFileDropEvent`, `pickAudioFiles(allowedExtensions)`, and `subscribeAudioFileDrop(handler)` calling `inspectAudioFiles` natively and sharing the existing browser input/drop helpers—keeping all `@tauri-apps/*` imports strictly inside `bridge.ts`.
-- [ ] **3-Tab Sidebar Activation & Mounted Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`):**
+- [x] **3-Tab Sidebar Activation & Mounted Queue Isolation (`src/components/layout/AppSidebar.tsx`, `src/App.tsx`):**
   - Set `{ id: "audio", label: "Audio", icon: Music, available: true }` in `AppSidebar.tsx` (`Documents`, `Images`, and `Audio` active; only `Video` remains `available: false` with `"Soon"`).
   - Mount `<AudioPage isActive={activeCategory === "audio"} />` alongside `<DocumentsPage />` and `<ImagesPage />` inside `src/App.tsx` (using `hidden`, `aria-hidden`, and `className="hidden"` when inactive) so switching across any of the 3 tabs mid-conversion preserves queued rows and active IPC channels without unmounting.
-- [ ] **Build the Audio Converter Feature Module (`src/features/audio/`):**
+- [x] **Build the Audio Converter Feature Module (`src/features/audio/`):**
   - `use-audio-queue.ts`: Manages queued audio items (including `durationMs`, `sampleRateHz`, `channels`, `bitrateKbps`, `sourceFormat`, `sourceRole`, `targetFormat`, status, live stage/progress, output info, error state), shared batch `AudioBatchOptionsState` (`bitrateKbps: 192`, `sampleRateHz: "original"`, `channels: "auto"`, `bitDepth: "bit16"`, `stripMetadata: true`), `"Set all to"` bulk target selector, active `jobId` tracking to ignore stale events after cancel/retry, and scoped `cancelJobs(ownActiveIds)` on `cancelAll`, `clearQueue`, and unmount.
   - `AudioOptionsPanel.tsx`: Clean, restrained collapsible inline settings bar (`border-b bg-muted/15`, respecting `AGENTS.md` UI rules—no nested rounded containers, no decorative gradients, `min-h-11` mobile touch targets, `aria-expanded` summary header like `192 kbps · Original Hz · Auto ch · Strip tags`):
     - **Bitrate** `Select` (`64 kbps · Voice`, `128 kbps · Standard`, `192 kbps · High`, `256 kbps · Studio`, `320 kbps · Max` — active when `hasLossyTarget`, subtly noting `MP3, M4A, AAC, OGG, OPUS` when only lossless targets are selected).

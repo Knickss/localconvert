@@ -7,6 +7,7 @@ import {
   type NavCategory,
 } from "@/components/layout/AppSidebar";
 import { Sheet } from "@/components/ui/sheet";
+import { AudioPage } from "@/features/audio/AudioPage";
 import { DocumentsPage } from "@/features/documents/DocumentsPage";
 import { ImagesPage } from "@/features/images/ImagesPage";
 
@@ -44,6 +45,13 @@ export function App() {
             className={activeCategory === "images" ? undefined : "hidden"}
           >
             <ImagesPage isActive={activeCategory === "images"} />
+          </div>
+          <div
+            hidden={activeCategory !== "audio"}
+            aria-hidden={activeCategory !== "audio"}
+            className={activeCategory === "audio" ? undefined : "hidden"}
+          >
+            <AudioPage isActive={activeCategory === "audio"} />
           </div>
         </main>
       </div>
