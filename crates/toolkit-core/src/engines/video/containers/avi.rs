@@ -1,5 +1,6 @@
 //! Streaming `AVI` (`RIFF....AVI ` + OpenDML `AVIX`) demuxer and indexed `MJPG` + `PCM` muxer.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -272,29 +273,39 @@ fn parse_opendml_std_index_bytes(bytes: &[u8], out: &mut Vec<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_opendml_indx<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
     end: u64,
     stream_end: u64,
     out: &mut Vec<bool>,
-) {
+    remaining_index_bytes: &mut usize,
+    visited_offsets: &mut HashSet<u64>,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<()> {
+    cancel.check()?;
+    let chunk_len = end.saturating_sub(start).min(MAX_INDEX_CHUNK_BYTES as u64) as usize;
+    if chunk_len == 0 || chunk_len > *remaining_index_bytes {
+        return Ok(());
+    }
     let Some(indx_bytes) = read_bounded_bytes(reader, start, end, MAX_INDEX_CHUNK_BYTES) else {
-        return;
+        return Ok(());
     };
+    *remaining_index_bytes = remaining_index_bytes.saturating_sub(indx_bytes.len());
     if indx_bytes.len() < 24 || out.len() >= MAX_INDEX_ENTRIES {
-        return;
+        return Ok(());
     }
     let longs_per_entry = u16::from_le_bytes([indx_bytes[0], indx_bytes[1]]) as usize;
     let index_type = indx_bytes[3];
 
     if index_type == AVI_INDEX_OF_CHUNKS {
         parse_opendml_std_index_bytes(&indx_bytes, out);
-        return;
+        return Ok(());
     }
 
     if index_type != AVI_SUPERINDEX_OF_INDEXES || longs_per_entry < 4 {
-        return;
+        return Ok(());
     }
     let entry_bytes = longs_per_entry.saturating_mul(4);
     let declared = u32::from_le_bytes([indx_bytes[4], indx_bytes[5], indx_bytes[6], indx_bytes[7]]) as usize;
@@ -304,7 +315,8 @@ fn parse_opendml_indx<R: Read + Seek + ?Sized>(
     let saved_pos = reader.stream_position().ok();
     let mut pos = 24usize;
     for _ in 0..count {
-        if out.len() >= MAX_INDEX_ENTRIES {
+        cancel.check()?;
+        if out.len() >= MAX_INDEX_ENTRIES || *remaining_index_bytes == 0 {
             break;
         }
         let Some(entry) = indx_bytes.get(pos..pos + 16) else {
@@ -316,19 +328,27 @@ fn parse_opendml_indx<R: Read + Seek + ?Sized>(
         let dw_size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
         pos = pos.saturating_add(entry_bytes);
 
-        if qw_offset >= stream_end || dw_size < 32 {
+        if qw_offset >= stream_end || dw_size < 32 || !visited_offsets.insert(qw_offset) {
             continue;
         }
         if reader.seek(SeekFrom::Start(qw_offset)).is_err() {
             continue;
         }
         if let Some(ix_hdr) = read_riff_chunk_header(reader, stream_end) {
+            let ix_len = ix_hdr
+                .payload_end
+                .saturating_sub(ix_hdr.payload_start)
+                .min(MAX_INDEX_CHUNK_BYTES as u64) as usize;
+            if ix_len == 0 || ix_len > *remaining_index_bytes {
+                continue;
+            }
             if let Some(ix_bytes) = read_bounded_bytes(
                 reader,
                 ix_hdr.payload_start,
                 ix_hdr.payload_end,
-                MAX_INDEX_CHUNK_BYTES,
+                (*remaining_index_bytes).min(MAX_INDEX_CHUNK_BYTES),
             ) {
+                *remaining_index_bytes = remaining_index_bytes.saturating_sub(ix_bytes.len());
                 parse_opendml_std_index_bytes(&ix_bytes, out);
             }
         }
@@ -337,6 +357,7 @@ fn parse_opendml_indx<R: Read + Seek + ?Sized>(
     if let Some(p) = saved_pos {
         let _ = reader.seek(SeekFrom::Start(p));
     }
+    Ok(())
 }
 
 fn parse_video_strf(
@@ -516,6 +537,7 @@ fn parse_audio_strf(strf: &[u8], stream: &mut AviStreamHeader) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_strl<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
@@ -523,13 +545,19 @@ fn parse_strl<R: Read + Seek + ?Sized>(
     stream_end: u64,
     stream_idx: usize,
     avih: &AvihInfo,
-) -> Option<AviStreamHeader> {
-    reader.seek(SeekFrom::Start(start)).ok()?;
+    remaining_index_bytes: &mut usize,
+    visited_offsets: &mut HashSet<u64>,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<Option<AviStreamHeader>> {
+    if reader.seek(SeekFrom::Start(start)).is_err() {
+        return Ok(None);
+    }
     let mut header: Option<AviStreamHeader> = None;
     let mut strf_bytes: Option<Vec<u8>> = None;
     let mut indx_keyframes = Vec::new();
 
     for _ in 0..MAX_RIFF_CHUNKS {
+        cancel.check()?;
         let Some(chunk) = read_riff_chunk_header(reader, end) else {
             break;
         };
@@ -583,15 +611,19 @@ fn parse_strl<R: Read + Seek + ?Sized>(
                     MAX_CODEC_CONFIG_BYTES,
                 );
             }
-            b"indx" => {
-                parse_opendml_indx(
-                    reader,
-                    chunk.payload_start,
-                    chunk.payload_end,
-                    stream_end,
-                    &mut indx_keyframes,
-                );
-            }
+            b"indx"
+                if header.as_ref().is_none_or(|h| h.kind == TrackKind::Video) => {
+                    parse_opendml_indx(
+                        reader,
+                        chunk.payload_start,
+                        chunk.payload_end,
+                        stream_end,
+                        &mut indx_keyframes,
+                        remaining_index_bytes,
+                        visited_offsets,
+                        cancel,
+                    )?;
+                }
             _ => {}
         }
         if reader.seek(SeekFrom::Start(chunk.next_pos)).is_err() {
@@ -599,15 +631,20 @@ fn parse_strl<R: Read + Seek + ?Sized>(
         }
     }
 
-    let mut stream = header?;
-    stream.indx_keyframes = indx_keyframes;
+    let mut stream = match header {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+    if stream.kind == TrackKind::Video {
+        stream.indx_keyframes = indx_keyframes;
+    }
     if let Some(strf) = strf_bytes.as_deref() {
         match stream.kind {
             TrackKind::Video => parse_video_strf(strf, &mut stream, avih),
             TrackKind::Audio => parse_audio_strf(strf, &mut stream),
         }
     }
-    Some(stream)
+    Ok(Some(stream))
 }
 
 fn parse_hdrl<R: Read + Seek + ?Sized>(
@@ -615,16 +652,20 @@ fn parse_hdrl<R: Read + Seek + ?Sized>(
     start: u64,
     end: u64,
     stream_end: u64,
-) -> (AvihInfo, Vec<AviStreamHeader>) {
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<(AvihInfo, Vec<AviStreamHeader>)> {
     let mut avih = AvihInfo::default();
     let mut streams = Vec::new();
     let mut next_stream_idx = 0usize;
+    let mut remaining_index_bytes = MAX_INDEX_CHUNK_BYTES;
+    let mut visited_offsets = HashSet::new();
 
     if reader.seek(SeekFrom::Start(start)).is_err() {
-        return (avih, streams);
+        return Ok((avih, streams));
     }
 
     for _ in 0..MAX_RIFF_CHUNKS {
+        cancel.check()?;
         let Some(chunk) = read_riff_chunk_header(reader, end) else {
             break;
         };
@@ -649,7 +690,10 @@ fn parse_hdrl<R: Read + Seek + ?Sized>(
                             stream_end,
                             stream_idx,
                             &avih,
-                        ) {
+                            &mut remaining_index_bytes,
+                            &mut visited_offsets,
+                            cancel,
+                        )? {
                             streams.push(stream);
                         }
                     }
@@ -662,7 +706,7 @@ fn parse_hdrl<R: Read + Seek + ?Sized>(
         }
     }
 
-    (avih, streams)
+    Ok((avih, streams))
 }
 
 fn parse_idx1_keyframes<R: Read + Seek + ?Sized>(
@@ -670,15 +714,19 @@ fn parse_idx1_keyframes<R: Read + Seek + ?Sized>(
     start: u64,
     end: u64,
     video_stream_idx: usize,
-) -> Vec<bool> {
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<Vec<bool>> {
     let len = end.saturating_sub(start);
     let count = ((len / 16) as usize).min(MAX_INDEX_ENTRIES);
     if count == 0 || reader.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut keyframes = Vec::new();
     let mut entry = [0u8; 16];
-    for _ in 0..count {
+    for i in 0..count {
+        if i.is_multiple_of(4_096) {
+            cancel.check()?;
+        }
         if reader.read_exact(&mut entry).is_err() {
             break;
         }
@@ -690,7 +738,7 @@ fn parse_idx1_keyframes<R: Read + Seek + ?Sized>(
             }
         }
     }
-    keyframes
+    Ok(keyframes)
 }
 
 fn collect_avix_movi_spans<R: Read + Seek + ?Sized>(
@@ -698,10 +746,15 @@ fn collect_avix_movi_spans<R: Read + Seek + ?Sized>(
     start: u64,
     stream_end: u64,
     movi_spans: &mut Vec<(u64, u64)>,
-) {
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<()> {
     let mut pos = start;
     for _ in 0..MAX_AVIX_CHUNKS {
-        if stream_end.saturating_sub(pos) < 12 || reader.seek(SeekFrom::Start(pos)).is_err() {
+        cancel.check()?;
+        if movi_spans.len() >= MAX_AVIX_CHUNKS
+            || stream_end.saturating_sub(pos) < 12
+            || reader.seek(SeekFrom::Start(pos)).is_err()
+        {
             break;
         }
         let Some(riff) = read_riff_chunk_header(reader, stream_end) else {
@@ -713,6 +766,10 @@ fn collect_avix_movi_spans<R: Read + Seek + ?Sized>(
                 let inner_start = riff.payload_start.saturating_add(4);
                 let _ = reader.seek(SeekFrom::Start(inner_start));
                 for _ in 0..MAX_RIFF_CHUNKS {
+                    cancel.check()?;
+                    if movi_spans.len() >= MAX_AVIX_CHUNKS {
+                        break;
+                    }
                     let Some(sub) = read_riff_chunk_header(reader, riff.payload_end) else {
                         break;
                     };
@@ -733,6 +790,7 @@ fn collect_avix_movi_spans<R: Read + Seek + ?Sized>(
         }
         pos = riff.next_pos;
     }
+    Ok(())
 }
 
 fn infer_video_keyframe(
@@ -810,7 +868,8 @@ impl AviDemuxStream {
             ((idx as i128)
                 .saturating_mul(self.video_scale as i128)
                 .saturating_mul(1_000_000)
-                / (self.video_rate as i128)) as i64
+                / (self.video_rate as i128))
+                .clamp(0, i64::MAX as i128) as i64
         } else {
             let us = if self.avih_us_per_frame > 0 {
                 self.avih_us_per_frame as u64
@@ -842,7 +901,8 @@ impl AviDemuxStream {
         {
             let frames_in_chunk = chunk_len / (self.audio_block_align as u64);
             let pts_us = ((self.audio_frames_seen as i128).saturating_mul(1_000_000)
-                / (self.audio_sample_rate_hz as i128)) as i64;
+                / (self.audio_sample_rate_hz as i128))
+                .clamp(0, i64::MAX as i128) as i64;
             let dur_us = (frames_in_chunk > 0).then(|| {
                 ((frames_in_chunk as u128).saturating_mul(1_000_000)
                     / (self.audio_sample_rate_hz as u128))
@@ -859,7 +919,8 @@ impl AviDemuxStream {
             let pts_us = (((units_before.saturating_add(self.audio_start as u64)) as i128)
                 .saturating_mul(self.audio_scale as i128)
                 .saturating_mul(1_000_000)
-                / (self.audio_rate as i128)) as i64;
+                / (self.audio_rate as i128))
+                .clamp(0, i64::MAX as i128) as i64;
             self.audio_bytes_seen = self.audio_bytes_seen.saturating_add(chunk_len);
             let units_after = self.audio_bytes_seen / (self.audio_sample_size as u64);
             let delta_units = units_after.saturating_sub(units_before);
@@ -879,7 +940,8 @@ impl AviDemuxStream {
             let pts_us = ((idx as i128)
                 .saturating_mul(self.audio_scale as i128)
                 .saturating_mul(1_000_000)
-                / (self.audio_rate as i128)) as i64;
+                / (self.audio_rate as i128))
+                .clamp(0, i64::MAX as i128) as i64;
             let dur_us = Some(
                 ((self.audio_scale as u128).saturating_mul(1_000_000) / (self.audio_rate as u128))
                     .max(1)
@@ -892,7 +954,8 @@ impl AviDemuxStream {
 
         if self.audio_avg_bytes_per_sec > 0 {
             let pts_us = ((self.audio_bytes_seen as i128).saturating_mul(1_000_000)
-                / (self.audio_avg_bytes_per_sec as i128)) as i64;
+                / (self.audio_avg_bytes_per_sec as i128))
+                .clamp(0, i64::MAX as i128) as i64;
             let dur_us = Some(
                 ((chunk_len as u128).saturating_mul(1_000_000)
                     / (self.audio_avg_bytes_per_sec as u128))
@@ -1088,8 +1151,13 @@ fn open_avi_demuxer(
                     let inner_start = chunk.payload_start.saturating_add(4);
                     match &list_type {
                         b"hdrl" => {
-                            let (parsed_avih, parsed_streams) =
-                                parse_hdrl(input.as_mut(), inner_start, chunk.payload_end, stream_end);
+                            let (parsed_avih, parsed_streams) = parse_hdrl(
+                                input.as_mut(),
+                                inner_start,
+                                chunk.payload_end,
+                                stream_end,
+                                ctx.cancel,
+                            )?;
                             avih = parsed_avih;
                             streams = parsed_streams;
                         }
@@ -1113,7 +1181,13 @@ fn open_avi_demuxer(
     // Scan OpenDML AVIX continuation RIFF chunks if present.
     let avix_start = first_riff_end.saturating_add(riff_size & 1);
     if avix_start < stream_end {
-        collect_avix_movi_spans(input.as_mut(), avix_start, stream_end, &mut movi_spans);
+        collect_avix_movi_spans(
+            input.as_mut(),
+            avix_start,
+            stream_end,
+            &mut movi_spans,
+            ctx.cancel,
+        )?;
     }
 
     let Some(video_stream) = streams.iter().find(|s| s.kind == TrackKind::Video).cloned() else {
@@ -1143,7 +1217,13 @@ fn open_avi_demuxer(
     let video_keyframes = if !video_stream.indx_keyframes.is_empty() {
         video_stream.indx_keyframes
     } else if let Some((idx_start, idx_end)) = idx1_span {
-        parse_idx1_keyframes(input.as_mut(), idx_start, idx_end, video_stream.stream_idx)
+        parse_idx1_keyframes(
+            input.as_mut(),
+            idx_start,
+            idx_end,
+            video_stream.stream_idx,
+            ctx.cancel,
+        )?
     } else {
         Vec::new()
     };

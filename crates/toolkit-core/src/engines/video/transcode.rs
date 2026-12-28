@@ -123,11 +123,11 @@ impl<'a, 'w> VideoTranscodePipeline<'a, 'w> {
 
     fn push_paced_frame(
         &mut self,
-        paced: Yuv420Frame,
+        paced: &Yuv420Frame,
         ctx: &VideoConversionContext<'_>,
     ) -> ToolkitResult<()> {
         ctx.limits.validate_dimensions(paced.width, paced.height)?;
-        let rotated = rotate_yuv420(&paced, self.rotation)
+        let rotated = rotate_yuv420(paced, self.rotation)
             .map_err(|e| normalize_video_err(e, self.source))?;
 
         let (dst_w, dst_h) = match self.target_dims {
@@ -396,6 +396,10 @@ pub fn transcode_stream(
     let mut audio_done = matches!(audio_mode, AudioTranscodeMode::Disabled);
     let mut last_percent = 10u8;
     let mut frames_encoded = 0u64;
+    let max_encoded_frames = (norm_ctx.limits.max_duration_secs as f64 * target_fps)
+        .ceil()
+        .max(1.0) as u64
+        + 2;
 
     while let Some(pkt) = demux_stream.next_packet(&norm_ctx)? {
         norm_ctx.cancel.check()?;
@@ -411,10 +415,27 @@ pub fn transcode_stream(
                     .push_packet(&pkt, &norm_ctx)
                     .map_err(|e| normalize_video_err(e, source))?;
                 for decoded in decoded_frames {
-                    let paced_frames = pacer.push_frame(decoded);
-                    for paced in paced_frames {
+                    pacer.push_frame_with(decoded, |paced| {
                         norm_ctx.cancel.check()?;
                         let rel_pts_us = paced.pts_us.max(0) as u64;
+                        norm_ctx.limits.validate_duration_ms(rel_pts_us / 1_000)?;
+                        if is_gif_target && frames_encoded >= norm_ctx.limits.max_gif_frames as u64 {
+                            let max_secs = ((norm_ctx.limits.max_gif_frames as f64) / target_fps)
+                                .floor()
+                                .max(1.0) as u64;
+                            return Err(ToolkitError::VideoDurationTooLong {
+                                duration_secs: rel_pts_us.div_ceil(1_000_000).max(max_secs + 1),
+                                max_duration_secs: max_secs,
+                            });
+                        }
+                        if frames_encoded >= max_encoded_frames {
+                            return Err(ToolkitError::VideoDurationTooLong {
+                                duration_secs: rel_pts_us
+                                    .div_ceil(1_000_000)
+                                    .max(norm_ctx.limits.max_duration_secs + 1),
+                                max_duration_secs: norm_ctx.limits.max_duration_secs,
+                            });
+                        }
                         pipeline.push_paced_frame(paced, &norm_ctx)?;
                         frames_encoded = frames_encoded.saturating_add(1);
                         if let Some(total_us) = expected_dur_us {
@@ -432,7 +453,8 @@ pub fn transcode_stream(
                                 );
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                     if pacer.reached_end() {
                         video_done = true;
                         break;
@@ -467,20 +489,41 @@ pub fn transcode_stream(
             .flush(&norm_ctx)
             .map_err(|e| normalize_video_err(e, source))?;
         for decoded in flushed_decoded {
-            for paced in pacer.push_frame(decoded) {
+            pacer.push_frame_with(decoded, |paced| {
                 norm_ctx.cancel.check()?;
+                let rel_pts_us = paced.pts_us.max(0) as u64;
+                norm_ctx.limits.validate_duration_ms(rel_pts_us / 1_000)?;
+                if is_gif_target && frames_encoded >= norm_ctx.limits.max_gif_frames as u64 {
+                    let max_secs = ((norm_ctx.limits.max_gif_frames as f64) / target_fps)
+                        .floor()
+                        .max(1.0) as u64;
+                    return Err(ToolkitError::VideoDurationTooLong {
+                        duration_secs: rel_pts_us.div_ceil(1_000_000).max(max_secs + 1),
+                        max_duration_secs: max_secs,
+                    });
+                }
+                if frames_encoded >= max_encoded_frames {
+                    return Err(ToolkitError::VideoDurationTooLong {
+                        duration_secs: rel_pts_us
+                            .div_ceil(1_000_000)
+                            .max(norm_ctx.limits.max_duration_secs + 1),
+                        max_duration_secs: norm_ctx.limits.max_duration_secs,
+                    });
+                }
                 pipeline.push_paced_frame(paced, &norm_ctx)?;
-            }
+                frames_encoded = frames_encoded.saturating_add(1);
+                Ok(())
+            })?;
             if pacer.reached_end() {
                 break;
             }
         }
     }
 
-    for paced in pacer.flush() {
+    pacer.flush_with(|paced| {
         norm_ctx.cancel.check()?;
-        pipeline.push_paced_frame(paced, &norm_ctx)?;
-    }
+        pipeline.push_paced_frame(paced, &norm_ctx)
+    })?;
 
     on_progress(92, "Flushing video encoder…");
     pipeline.finish_video_encoder(&norm_ctx)?;

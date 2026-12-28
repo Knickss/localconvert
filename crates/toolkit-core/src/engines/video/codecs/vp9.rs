@@ -23,6 +23,247 @@ pub struct Vp9FrameEncoder;
 struct Vp9DecodeSession {
     decoder: Vp9Decoder,
     last_duration_us: Option<u64>,
+    ref_dims: [(u32, u32); 8],
+}
+
+struct Vp9BitReader<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> Vp9BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos / 8;
+        let bit_idx = 7 - (self.bit_pos % 8);
+        let b = *self.bytes.get(byte_idx)?;
+        self.bit_pos = self.bit_pos.checked_add(1)?;
+        Some(((b >> bit_idx) & 1) as u32)
+    }
+
+    fn read_bits(&mut self, count: usize) -> Option<u32> {
+        if count > 32 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..count {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+}
+
+fn vp9_skip_color_config(br: &mut Vp9BitReader<'_>, profile: u32) -> Option<()> {
+    if profile >= 2 {
+        let _ten_or_twelve_bit = br.read_bit()?;
+    }
+    let color_space = br.read_bits(3)?;
+    if color_space != 7 {
+        let _color_range = br.read_bit()?;
+        if profile == 1 || profile == 3 {
+            let _subsampling_x = br.read_bit()?;
+            let _subsampling_y = br.read_bit()?;
+            let _reserved_zero = br.read_bit()?;
+        }
+    } else if profile == 1 || profile == 3 {
+        let _reserved_zero = br.read_bit()?;
+    }
+    Some(())
+}
+
+fn split_vp9_superframe_checked(data: &[u8]) -> ToolkitResult<Vec<&[u8]>> {
+    if data.len() >= 2 {
+        let marker = data[data.len() - 1];
+        if (marker & 0xE0) == 0xC0 {
+            let bytes_per_size = (((marker >> 3) & 0x03) + 1) as usize;
+            let frame_count = ((marker & 0x07) + 1) as usize;
+            let index_sz = 2usize
+                .checked_add(frame_count.saturating_mul(bytes_per_size))
+                .ok_or_else(|| vp9_malformed("VP9 superframe index overflow.".to_string()))?;
+            if data.len() >= index_sz && data[data.len() - index_sz] == marker {
+                let payload_len = data.len() - index_sz;
+                let sizes_start = payload_len + 1;
+                let mut frames = Vec::with_capacity(frame_count);
+                let mut offset = 0usize;
+                for i in 0..frame_count {
+                    let entry_start = sizes_start + i * bytes_per_size;
+                    let mut sz = 0usize;
+                    for b in 0..bytes_per_size {
+                        let byte = *data.get(entry_start + b).ok_or_else(|| {
+                            vp9_malformed("Truncated VP9 superframe size entry.".to_string())
+                        })?;
+                        sz |= (byte as usize) << (b * 8);
+                    }
+                    // Reject 32-bit overflow or out-of-bounds spans before invoking `rusty_vp9`.
+                    let end = offset.checked_add(sz).ok_or_else(|| {
+                        vp9_malformed("VP9 superframe frame size overflow.".to_string())
+                    })?;
+                    if sz == 0 || end > payload_len {
+                        return Err(vp9_malformed(
+                            "VP9 superframe entry extends past packet bounds.".to_string(),
+                        ));
+                    }
+                    let slice = data.get(offset..end).ok_or_else(|| {
+                        vp9_malformed("VP9 superframe slice out of bounds.".to_string())
+                    })?;
+                    frames.push(slice);
+                    offset = end;
+                }
+                return Ok(frames);
+            }
+        }
+    }
+    Ok(vec![data])
+}
+
+fn validate_vp9_subframe_header(
+    subframe: &[u8],
+    ref_dims: &mut [(u32, u32); 8],
+    limits: &crate::engines::video::VideoSafetyLimits,
+) -> ToolkitResult<()> {
+    let mut br = Vp9BitReader::new(subframe);
+    let Some(frame_marker) = br.read_bits(2) else {
+        return Ok(());
+    };
+    if frame_marker != 2 {
+        return Err(vp9_malformed("Invalid VP9 frame marker.".to_string()));
+    }
+    let Some(profile_low) = br.read_bit() else {
+        return Ok(());
+    };
+    let Some(profile_high) = br.read_bit() else {
+        return Ok(());
+    };
+    let profile = (profile_high << 1) | profile_low;
+    if profile == 3 && br.read_bit().is_none() {
+        return Ok(());
+    }
+    let Some(show_existing_frame) = br.read_bit() else {
+        return Ok(());
+    };
+    if show_existing_frame == 1 {
+        let Some(idx) = br.read_bits(3) else {
+            return Ok(());
+        };
+        let (w, h) = ref_dims[idx as usize];
+        if w > 0 && h > 0 {
+            limits.validate_dimensions(w, h)?;
+        }
+        return Ok(());
+    }
+    let Some(frame_type) = br.read_bit() else {
+        return Ok(());
+    };
+    let Some(show_frame) = br.read_bit() else {
+        return Ok(());
+    };
+    let Some(error_resilient_mode) = br.read_bit() else {
+        return Ok(());
+    };
+
+    if frame_type == 0 {
+        let Some(sync) = br.read_bits(24) else {
+            return Ok(());
+        };
+        if sync != 0x49_83_42 {
+            return Err(vp9_malformed("Invalid VP9 keyframe sync code.".to_string()));
+        }
+        if vp9_skip_color_config(&mut br, profile).is_none() {
+            return Ok(());
+        }
+        let (Some(w_m1), Some(h_m1)) = (br.read_bits(16), br.read_bits(16)) else {
+            return Ok(());
+        };
+        let w = w_m1.saturating_add(1);
+        let h = h_m1.saturating_add(1);
+        limits.validate_dimensions(w, h)?;
+        ref_dims.fill((w, h));
+        return Ok(());
+    }
+
+    let intra_only = if show_frame == 0 {
+        let Some(flag) = br.read_bit() else {
+            return Ok(());
+        };
+        flag
+    } else {
+        0
+    };
+    if error_resilient_mode == 0 && br.read_bits(2).is_none() {
+        return Ok(());
+    }
+    if intra_only == 1 {
+        let Some(sync) = br.read_bits(24) else {
+            return Ok(());
+        };
+        if sync != 0x49_83_42 {
+            return Err(vp9_malformed("Invalid VP9 intra-only sync code.".to_string()));
+        }
+        if profile > 0 && vp9_skip_color_config(&mut br, profile).is_none() {
+            return Ok(());
+        }
+        let Some(refresh_flags) = br.read_bits(8) else {
+            return Ok(());
+        };
+        let (Some(w_m1), Some(h_m1)) = (br.read_bits(16), br.read_bits(16)) else {
+            return Ok(());
+        };
+        let w = w_m1.saturating_add(1);
+        let h = h_m1.saturating_add(1);
+        limits.validate_dimensions(w, h)?;
+        for (slot, dim) in ref_dims.iter_mut().enumerate() {
+            if (refresh_flags & (1u32 << slot)) != 0 {
+                *dim = (w, h);
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(refresh_flags) = br.read_bits(8) else {
+        return Ok(());
+    };
+    let mut ref_idxs = [0usize; 3];
+    for slot in &mut ref_idxs {
+        let Some(idx) = br.read_bits(3) else {
+            return Ok(());
+        };
+        let Some(_) = br.read_bit() else {
+            return Ok(());
+        };
+        *slot = idx as usize;
+    }
+    let mut resolved_dims: Option<(u32, u32)> = None;
+    for &idx in &ref_idxs {
+        let Some(found) = br.read_bit() else {
+            return Ok(());
+        };
+        if found == 1 {
+            let dims = ref_dims[idx];
+            if dims.0 > 0 && dims.1 > 0 {
+                resolved_dims = Some(dims);
+            }
+            break;
+        }
+    }
+    let (w, h) = match resolved_dims {
+        Some(dims) => dims,
+        None => {
+            let (Some(w_m1), Some(h_m1)) = (br.read_bits(16), br.read_bits(16)) else {
+                return Ok(());
+            };
+            (w_m1.saturating_add(1), h_m1.saturating_add(1))
+        }
+    };
+    limits.validate_dimensions(w, h)?;
+    for (slot, dim) in ref_dims.iter_mut().enumerate() {
+        if (refresh_flags & (1u32 << slot)) != 0 {
+            *dim = (w, h);
+        }
+    }
+    Ok(())
 }
 
 fn vp9_malformed(reason: String) -> ToolkitError {
@@ -244,6 +485,7 @@ impl VideoFrameDecoder for Vp9FrameDecoder {
         Ok(Box::new(Vp9DecodeSession {
             decoder: Vp9Decoder::new(),
             last_duration_us: None,
+            ref_dims: [(0, 0); 8],
         }))
     }
 }
@@ -259,6 +501,9 @@ impl VideoFrameDecodeSession for Vp9DecodeSession {
             return Ok(Vec::new());
         }
         self.last_duration_us = packet.duration_us;
+        for subframe in split_vp9_superframe_checked(&packet.data)? {
+            validate_vp9_subframe_header(subframe, &mut self.ref_dims, ctx.limits)?;
+        }
         self.decoder
             .push(&packet.data, Some(packet.pts_us))
             .map_err(|err| vp9_malformed(format!("VP9 packet error: {err}")))?;
@@ -322,7 +567,7 @@ impl Vp9EncodeSession {
                         .unwrap_or((self.last_pts_us, Some(self.default_dur_us)));
                     let pts_us = pkt.pts.unwrap_or(fallback_pts);
                     let dur_us = dur_opt.unwrap_or(self.default_dur_us);
-                    self.last_pts_us = pts_us.saturating_add(dur_us as i64);
+                    self.last_pts_us = pts_us.saturating_add(dur_us.min(i64::MAX as u64) as i64);
                     let is_keyframe = pkt.keyframe
                         || pkt
                             .data

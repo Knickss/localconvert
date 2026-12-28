@@ -1,30 +1,30 @@
 # LocalConvert
 
-**100% offline, native local document, image, and audio converter** built with Rust and Tauri v2. Every file stays on your machine — no uploads, no accounts, no telemetry, and no network access required.
+**100% offline, native local document, image, audio, and video converter** built with Rust and Tauri v2. Every file stays on your machine — no uploads, no accounts, no telemetry, and no network access required.
 
 ## Download for Windows (`.exe`)
 
 **[Download the latest Windows release](https://github.com/Knickss/localconvert/releases/latest)**
 
 Each release includes:
-- **`LocalConvert_0.3.0_x64-setup.exe`** — Standard Windows NSIS installer (per-user install, no administrator rights required).
+- **`LocalConvert_0.4.0_x64-setup.exe`** — Standard Windows NSIS installer (per-user install, no administrator rights required).
 - **`localconvert.exe`** — Standalone portable executable.
 - **`SHA256SUMS.txt`** — SHA-256 checksums for verifying download integrity.
 
 To verify your download on Windows PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\LocalConvert_0.3.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\LocalConvert_0.4.0_x64-setup.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
 ## Offline Privacy & Architecture Highlights
 
 - **Strictly offline:** Network permissions are omitted from the Tauri capability boundary, and the WebView enforces a locked-down CSP with zero telemetry, analytics, or cloud fallbacks.
-- **Native Rust performance:** Multi-core parallel batch conversion queue with live progress streaming, cooperative cancellation, bounded $O(1)$-memory streaming audio processing, and Zero-Byte IPC (only file paths, job metadata, and progress events cross the JS ↔ Rust bridge — never raw file bytes).
-- **Safe file handling:** Original source files are never mutated or overwritten. Output filename collisions are automatically disambiguated (`report (1).pdf`, `photo (1).jpg`, `recording (1).mp3`), writes are committed atomically via temp file + rename, and temporary staging directories are automatically purged on completion, error, or cancellation.
-- **Privacy-first image & audio handling:** EXIF orientation is baked into canonical upright pixels before re-encoding, EXIF/GPS metadata is stripped by default from images, and ID3/Vorbis/MP4 metadata tags and album art are stripped by default from audio outputs.
-- **Zero heavyweight external dependencies:** Built with pure-Rust document, image, and audio converters, embedded Typst PDF typesetting, and offline SVG rasterization using bundled metric-compatible fonts — no LibreOffice, TeX Live, Pandoc, ImageMagick, `libwebp`, or FFmpeg installation needed.
+- **Native Rust performance:** Multi-core parallel batch conversion queue with live progress streaming, cooperative cancellation, bounded video encoder concurrency, bounded $O(1)$-memory streaming audio and video processing, and Zero-Byte IPC (only file paths, job metadata, and progress events cross the JS ↔ Rust bridge — never raw file bytes).
+- **Safe file handling:** Original source files are never mutated or overwritten. Output filename collisions are automatically disambiguated (`report (1).pdf`, `photo (1).jpg`, `recording (1).mp3`, `clip (1).mp4`), writes are committed atomically via temp file + rename, and temporary staging directories are automatically purged on completion, error, or cancellation.
+- **Privacy-first image, audio & video handling:** EXIF orientation and mobile video rotation matrices are baked into canonical upright pixels before re-encoding, EXIF/GPS metadata is stripped by default from images, ID3/Vorbis/MP4 metadata tags and album art are stripped by default from audio outputs, and GPS/location, device, timestamp, and container tags are stripped by default from video outputs.
+- **Zero heavyweight external dependencies:** Built with pure-Rust document, image, audio, and video converters (including smart lossless packet remuxing and full frame transcoding), embedded Typst PDF typesetting, and offline SVG rasterization using bundled metric-compatible fonts — no LibreOffice, TeX Live, Pandoc, ImageMagick, `libwebp`, or FFmpeg installation needed.
 - **Android-ready core:** All portable conversion logic lives in `crates/toolkit-core` (zero `tauri` or Win32 dependencies) and is continuously checked against `aarch64-linux-android`.
 
 ## Supported Document Formats (v0.1 — 12 Formats, 88 Conversion Pairs)
@@ -119,6 +119,38 @@ Accepted as input files to extract and transcode audio tracks directly with zero
 - **Bit depth:** Export `16-bit`, `24-bit`, or `32-bit Float` (`WAV`) for lossless `WAV`, `FLAC`, and `AIFF` targets.
 - **Privacy:** **Strip ID3 & metadata tags** is enabled by default, removing ID3v1/v2 tags, Vorbis comments, album art, and identifying MP4/iTunes atoms.
 
+## Supported Video Formats (v0.4 — 9 Formats, 48 Conversion Pairs)
+
+### Core Two-Way Formats (Input ↔ Output)
+
+| Format | Name | Notes |
+| :--- | :--- | :--- |
+| **`MP4`** | MPEG-4 Video Container | Fast-start (`moov`-before-`mdat`) `H.264` + `AAC-LC` output (or lossless stream copy); decodes `H.264`, `HEVC`, `VP9`, `AV1`, and `MJPEG` |
+| **`MKV`** | Matroska Multimedia Container | Indexed EBML (`SeekHead` + `Cues`) carrying `H.264` or `VP9` + `Opus`/`AAC` (with lossless remux from compatible sources) |
+| **`WEBM`** | WebM Open Web Media | Royalty-free HTML5 web container encoding indexed `VP9` + `48 kHz` `Opus`; decodes `VP8`, `VP9`, and `AV1` + `Opus`/`Vorbis` |
+| **`MOV`** | Apple QuickTime Movie | Fast-start QuickTime (`qt  `) encoding `H.264` + `AAC-LC` or `Linear PCM`; decodes `H.264`, `HEVC`, `MJPEG`, `VP9`, and `AV1` with automatic `tkhd` rotation normalization |
+| **`AVI`** | Audio Video Interleave | Indexed `RIFF....AVI ` (`idx1`) encoding `MJPEG` + `16-bit PCM`; decodes `MJPG`, `H.264`, `VP8`, `VP9`, and raw `DIB` frames |
+| **`GIF`** | Animated GIF (`GIF89a`) | Two-way animation: exports `NeuQuant` dithered, dirty-rect optimized animated GIFs (`10–24 fps` / custom FPS, loop toggle), and converts animated `.gif` clips into compact silent `MP4` / `WEBM` / `MKV` / `MOV` / `AVI` |
+
+### Input-Only Rescue Formats (Input → Core Output)
+
+Accepted as input files to rescue broadcast, streaming, camcorder, and legacy mobile captures into modern containers — never shown in **Convert to** target dropdowns.
+
+| Format | Name | Rescue Behavior |
+| :--- | :--- | :--- |
+| **`TS`** | MPEG Transport Stream / AVCHD | Rescues `188`/`192`-byte `.ts` / `.mts` / `.m2ts` recordings (`H.264`/`HEVC` + `AAC`/`MP3`) with lossless remux for `H.264 + AAC` |
+| **`FLV`** | Flash Video / RTMP Recording | Rescues archived `.flv` / `.f4v` stream dumps (`H.264` + `AAC`/`MP3`/`PCM` and Enhanced-RTMP `HEVC`/`VP9`/`AV1`) |
+| **`3GP`** | 3GPP Mobile Video | Rescues legacy mobile and dashcam `.3gp` / `.3g2` captures (`H.264`/`HEVC`/`MJPEG` + `AAC`) |
+
+### Built-in Video Options
+
+- **Quality / Mode:** `Smart · Auto Remux` (zero-loss packet stream copy when codec, geometry, rotation, and trim permit), `High Quality`, `Balanced`, or `Compact · Smaller File`.
+- **Resolution:** Keep `Original` or downscale within `1080p`, `720p`, `480p`, or `360p` (aspect-ratio preserving, portrait-aware, never enlarging smaller sources, and even-dimension aligned for `YUV 4:2:0`).
+- **Frame rate:** Keep `Original` (automatically capped at `15 fps` for `GIF` exports unless overridden) or select `60`, `30`, `24`, `15`, or `10 fps`.
+- **Sample-accurate trim:** Optional `Start` and `End` timestamps (`MM:SS`, `HH:MM:SS`, or seconds) for cutting clips with synchronized A/V output.
+- **Audio & GIF controls:** Toggle **Remove audio** (`Mute`) and conditional **Loop GIF** (enabled by default for `GIF` targets).
+- **Rotation & privacy:** Automatic `90°`/`180°`/`270°` mobile rotation normalization plus **Strip metadata & GPS** enabled by default.
+
 ## Building from Source
 
 ### Prerequisites
@@ -148,7 +180,7 @@ cargo check --package toolkit-core --target aarch64-linux-android
 
 ## Roadmap
 
-See [`docs/VISION.md`](docs/VISION.md) for the broader roadmap, including the **Video** converter, an offline **PDF utility suite** (merge, split, reorder, true redaction, compression), **privacy & verification tools** (metadata scrubber, file encryption, shredder, checksum verifier, QR generator), and native **Android (`.apk` / `.aab`)** builds. *(Document, Image, and Audio converters are shipped in v0.3.)*
+See [`docs/VISION.md`](docs/VISION.md) for the broader roadmap, including an offline **PDF utility suite** (merge, split, reorder, true redaction, compression), **privacy & verification tools** (metadata scrubber, file encryption, shredder, checksum verifier, QR generator), and native **Android (`.apk` / `.aab`)** builds. *(Document, Image, Audio, and Video converters are shipped in v0.4.)*
 
 ## License
 

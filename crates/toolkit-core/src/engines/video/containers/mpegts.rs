@@ -64,6 +64,7 @@ fn is_valid_ts_header(ts: &[u8]) -> bool {
     ts.len() >= 4
         && ts[0] == TS_SYNC_BYTE
         && (ts[1] & 0x80) == 0
+        && (ts[3] & 0xC0) == 0
         && ((ts[3] >> 4) & 0x03) != 0b00
 }
 
@@ -196,9 +197,13 @@ impl TsPacketReader {
         Ok(true)
     }
 
-    fn next_packet(&mut self) -> ToolkitResult<Option<[u8; TS_PACKET_SIZE]>> {
+    fn next_packet(
+        &mut self,
+        cancel: &crate::engines::CancellationToken,
+    ) -> ToolkitResult<Option<[u8; TS_PACKET_SIZE]>> {
         let mut skipped = 0usize;
         loop {
+            cancel.check()?;
             if !self.ensure_bytes(self.packet_size)? {
                 return Ok(None);
             }
@@ -219,6 +224,10 @@ impl TsPacketReader {
                     || self.buf[sync_idx + self.packet_size] == TS_SYNC_BYTE
                 {
                     self.pos += self.packet_size;
+                    skipped = skipped.saturating_add(self.packet_size);
+                    if skipped > TS_RESYNC_LIMIT_BYTES {
+                        return Ok(None);
+                    }
                     continue;
                 }
             }
@@ -254,6 +263,9 @@ impl TsPacketReader {
                 Some(rel) => {
                     self.pos += rel;
                     skipped = skipped.saturating_add(rel);
+                    if skipped > TS_RESYNC_LIMIT_BYTES {
+                        return Ok(None);
+                    }
                 }
                 None => {
                     let advance = avail.saturating_sub(self.packet_size.saturating_sub(1)).max(1);
@@ -760,9 +772,9 @@ impl TsDemuxStream {
         self.pending_au_has_ts = false;
     }
 
-    fn process_video_pes(&mut self, pes_bytes: &[u8]) {
+    fn process_video_pes(&mut self, pes_bytes: &[u8]) -> ToolkitResult<()> {
         let Some(parsed) = parse_pes_packet(pes_bytes) else {
-            return;
+            return Ok(());
         };
         let pes_ts = parsed.raw_pts.map(|raw_pts| {
             let (pts_t, dts_t) = self
@@ -819,6 +831,14 @@ impl TsDemuxStream {
                 }
             }
 
+            if self.pending_au.len().saturating_add(4).saturating_add(nalu.len())
+                > MAX_PES_PACKET_BYTES
+            {
+                return Err(ToolkitError::MalformedVideo {
+                    format: VideoFormat::Ts,
+                    reason: "MPEG-TS video access unit exceeds safety limit.".to_string(),
+                });
+            }
             self.pending_au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
             self.pending_au.extend_from_slice(nalu);
             if is_vcl {
@@ -828,6 +848,7 @@ impl TsDemuxStream {
                 self.pending_au_is_keyframe = true;
             }
         }
+        Ok(())
     }
 
     fn drain_adts_frames(&mut self, flush_all: bool) {
@@ -1019,10 +1040,10 @@ impl VideoDemuxStream for TsDemuxStream {
                 return Ok(None);
             }
 
-            let Some(ts) = self.reader.next_packet()? else {
+            let Some(ts) = self.reader.next_packet(ctx.cancel)? else {
                 self.eof = true;
                 if let Some(v_pes) = self.video_pes.flush() {
-                    self.process_video_pes(&v_pes);
+                    self.process_video_pes(&v_pes)?;
                 }
                 self.flush_pending_au();
                 if let Some(a_pes) = self.audio_pes.flush() {
@@ -1049,7 +1070,7 @@ impl VideoDemuxStream for TsDemuxStream {
             if pid == self.video_pid {
                 let completed = self.video_pes.push_ts_payload(pusi, payload)?;
                 for pes in completed {
-                    self.process_video_pes(&pes);
+                    self.process_video_pes(&pes)?;
                 }
             } else if Some(pid) == self.audio_pid {
                 let completed = self.audio_pes.push_ts_payload(pusi, payload)?;
@@ -1148,7 +1169,7 @@ fn open_ts_demuxer(
 
     while bytes_probed < MAX_HEAD_PROBE_BYTES {
         ctx.cancel.check()?;
-        let Some(ts) = reader.next_packet()? else {
+        let Some(ts) = reader.next_packet(ctx.cancel)? else {
             break;
         };
         bytes_probed = bytes_probed.saturating_add(packet_size);

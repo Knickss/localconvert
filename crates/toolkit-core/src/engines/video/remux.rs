@@ -64,7 +64,26 @@ pub fn is_video_codec_compatible_with_target(codec: &VideoCodecId, target: Video
     }
 }
 
+fn validate_audio_params(
+    sample_rate_hz: u32,
+    channels: u8,
+    source_format: AudioFormat,
+) -> ToolkitResult<()> {
+    if !(4_000..=384_000).contains(&sample_rate_hz) || !(1..=8).contains(&channels) {
+        return Err(ToolkitError::MalformedAudio {
+            format: source_format,
+            reason: format!(
+                "Unsupported audio stream parameters ({sample_rate_hz} Hz, {channels} ch)."
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn is_audio_codec_compatible_with_target(audio: &AudioTrackConfig, target: VideoFormat) -> bool {
+    if !(4_000..=384_000).contains(&audio.sample_rate_hz) || !(1..=8).contains(&audio.channels) {
+        return false;
+    }
     match target {
         VideoFormat::Mp4 => audio.codec == AudioCodecSummary::Aac,
         VideoFormat::Mov => {
@@ -228,6 +247,7 @@ impl PacketAudioDecoder {
                 decoder: Box::new(RustyMp3Decoder::new()),
             }),
             AudioCodecSummary::Pcm => {
+                validate_audio_params(cfg.sample_rate_hz, cfg.channels, source_format)?;
                 let tag = if cfg.codec_config.len() == 4 {
                     [
                         cfg.codec_config[0],
@@ -240,11 +260,12 @@ impl PacketAudioDecoder {
                 };
                 Ok(Self::Pcm {
                     tag,
-                    sample_rate_hz: cfg.sample_rate_hz.max(1),
-                    channels: cfg.channels.max(1),
+                    sample_rate_hz: cfg.sample_rate_hz,
+                    channels: cfg.channels,
                 })
             }
             AudioCodecSummary::Vorbis | AudioCodecSummary::Flac | AudioCodecSummary::Alac => {
+                validate_audio_params(cfg.sample_rate_hz, cfg.channels, source_format)?;
                 let codec_type = match cfg.codec {
                     AudioCodecSummary::Vorbis => CODEC_TYPE_VORBIS,
                     AudioCodecSummary::Flac => CODEC_TYPE_FLAC,
@@ -259,7 +280,7 @@ impl PacketAudioDecoder {
                 let mut params = CodecParameters::new();
                 params
                     .for_codec(codec_type)
-                    .with_sample_rate(cfg.sample_rate_hz.max(1));
+                    .with_sample_rate(cfg.sample_rate_hz);
                 if !cfg.codec_config.is_empty() {
                     params.with_extra_data(cfg.codec_config.clone().into_boxed_slice());
                 }
@@ -274,8 +295,8 @@ impl PacketAudioDecoder {
                     })?;
                 Ok(Self::Symphonia {
                     decoder,
-                    sample_rate_hz: cfg.sample_rate_hz.max(1),
-                    channels: cfg.channels.max(1),
+                    sample_rate_hz: cfg.sample_rate_hz,
+                    channels: cfg.channels,
                     source_format,
                     pcm_scratch: Vec::new(),
                 })
@@ -320,7 +341,21 @@ impl PacketAudioDecoder {
                     return Ok(None);
                 }
                 let ch = *channels as usize;
-                let mut slice = scratch[start_frame * ch..frames * ch].to_vec();
+                let (Some(start_idx), Some(end_idx)) =
+                    (start_frame.checked_mul(ch), frames.checked_mul(ch))
+                else {
+                    return Err(ToolkitError::MalformedAudio {
+                        format: source_format,
+                        reason: "Opus frame index overflow.".to_string(),
+                    });
+                };
+                let Some(raw_slice) = scratch.get(start_idx..end_idx) else {
+                    return Err(ToolkitError::MalformedAudio {
+                        format: source_format,
+                        reason: "Opus decoded frame exceeds scratch buffer bounds.".to_string(),
+                    });
+                };
+                let mut slice = raw_slice.to_vec();
                 if *mapping_family == 1 && ch >= 3 {
                     remap_vorbis_surround_to_itu(&mut slice, ch);
                 }
@@ -341,7 +376,17 @@ impl PacketAudioDecoder {
                     if decoded.channels == 0 || decoded.sample_rate == 0 || decoded.samples.is_empty() {
                         return Ok(None);
                     }
-                    let ch = u8::try_from(decoded.channels).unwrap_or(2);
+                    if decoded.channels > 8 {
+                        return Err(ToolkitError::MalformedAudio {
+                            format: source_format,
+                            reason: format!(
+                                "Unsupported AAC channel count ({}).",
+                                decoded.channels
+                            ),
+                        });
+                    }
+                    let ch = decoded.channels as u8;
+                    validate_audio_params(decoded.sample_rate, ch, source_format)?;
                     let samples: Vec<f32> = decoded.samples.into_iter().map(sanitize_finite).collect();
                     Ok(PcmChunk::new_interleaved(samples, decoded.channels as usize)
                         .map(|chunk| (decoded.sample_rate, ch, chunk)))
@@ -857,6 +902,7 @@ pub struct StreamingPacketAudioTranscoder {
     source_format: AudioFormat,
     decoder: PacketAudioDecoder,
     dsp: Option<AudioDspPipeline>,
+    initialized_sr_ch: Option<(u32, u8)>,
     sink: PacketAudioSink,
     target_spec: AudioEncodeSpec,
     target_config: AudioTrackConfig,
@@ -887,6 +933,7 @@ impl StreamingPacketAudioTranscoder {
         trim_us: Option<(i64, Option<i64>)>,
     ) -> ToolkitResult<Self> {
         let source_format = source_to_audio_format(source);
+        validate_audio_params(src_cfg.sample_rate_hz, src_cfg.channels, source_format)?;
         let decoder = PacketAudioDecoder::open(source_format, src_cfg)?;
         let channels = src_cfg.channels.clamp(1, 2);
 
@@ -979,6 +1026,7 @@ impl StreamingPacketAudioTranscoder {
             source_format,
             decoder,
             dsp: None,
+            initialized_sr_ch: None,
             sink,
             target_spec,
             target_config,
@@ -1032,7 +1080,18 @@ impl StreamingPacketAudioTranscoder {
         };
 
         if let Some((sr, ch, chunk)) = decoded {
+            validate_audio_params(sr, ch, self.source_format)?;
             self.decoded_any = true;
+            if let Some((init_sr, init_ch)) = self.initialized_sr_ch {
+                if sr != init_sr || ch != init_ch {
+                    return Err(ToolkitError::MalformedAudio {
+                        format: self.source_format,
+                        reason: format!(
+                            "Audio stream format changed mid-stream ({init_sr} Hz/{init_ch} ch -> {sr} Hz/{ch} ch)."
+                        ),
+                    });
+                }
+            }
             if self.dsp.is_none() {
                 let rel_trim = match self.trim_us {
                     Some((start_us, end_us)) => {
@@ -1073,6 +1132,7 @@ impl StreamingPacketAudioTranscoder {
                     rel_trim,
                     self.audio_limits.max_chunk_frames,
                 )?);
+                self.initialized_sr_ch = Some((sr, ch));
             }
             if let Some(dsp) = self.dsp.as_mut() {
                 dsp.push_chunk(&chunk, &mut self.sink, &audio_ctx)?;
@@ -1199,6 +1259,10 @@ pub fn remux_stream(
                         video_cfg.coded_width = sps_info.width;
                         video_cfg.coded_height = sps_info.height;
                     }
+                }
+                if video_cfg.coded_width > 0 && video_cfg.coded_height > 0 {
+                    ctx.limits
+                        .validate_dimensions(video_cfg.coded_width, video_cfg.coded_height)?;
                 }
             }
         }

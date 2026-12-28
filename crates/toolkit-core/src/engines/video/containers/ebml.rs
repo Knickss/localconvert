@@ -246,7 +246,16 @@ fn read_elem_header<R: Read + Seek + ?Sized>(reader: &mut R, limit_end: u64) -> 
     if data_start > limit_end {
         return None;
     }
-    let data_end = size_opt.and_then(|s| data_start.checked_add(s).map(|e| e.min(limit_end)));
+    let data_end = match size_opt {
+        Some(s) => {
+            let end = data_start.checked_add(s)?;
+            if end > limit_end {
+                return None;
+            }
+            Some(end)
+        }
+        None => None,
+    };
     Some(ElemHeader {
         id,
         header_start,
@@ -373,23 +382,30 @@ fn parse_seek_head<R: Read + Seek + ?Sized>(
     end: u64,
     info_rel: &mut Option<u64>,
     tracks_rel: &mut Option<u64>,
-) {
+    remaining: &mut usize,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<()> {
     if reader.seek(SeekFrom::Start(start)).is_err() {
-        return;
+        return Ok(());
     }
-    let mut seen = 0usize;
-    while seen < MAX_EBML_HEADER_ELEMENTS {
+    while *remaining > 0 {
+        cancel.check()?;
         let Some(hdr) = read_elem_header(reader, end) else {
             break;
         };
-        seen += 1;
+        *remaining -= 1;
         let Some(elem_end) = hdr.data_end else {
             break;
         };
         if hdr.id == ID_SEEK {
             let mut seek_id: Option<u64> = None;
             let mut seek_pos: Option<u64> = None;
-            while let Some(ch) = read_elem_header(reader, elem_end) {
+            while *remaining > 0 {
+                cancel.check()?;
+                let Some(ch) = read_elem_header(reader, elem_end) else {
+                    break;
+                };
+                *remaining -= 1;
                 let Some(ce) = ch.data_end else {
                     break;
                 };
@@ -413,24 +429,27 @@ fn parse_seek_head<R: Read + Seek + ?Sized>(
             break;
         }
     }
+    Ok(())
 }
 
 fn parse_info<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
     end: u64,
-) -> (u64, Option<f64>) {
+    remaining: &mut usize,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<(u64, Option<f64>)> {
     let mut scale = DEFAULT_TIMESTAMP_SCALE_NS;
     let mut duration_ticks = None;
     if reader.seek(SeekFrom::Start(start)).is_err() {
-        return (scale, duration_ticks);
+        return Ok((scale, duration_ticks));
     }
-    let mut seen = 0usize;
-    while seen < MAX_EBML_HEADER_ELEMENTS {
+    while *remaining > 0 {
+        cancel.check()?;
         let Some(hdr) = read_elem_header(reader, end) else {
             break;
         };
-        seen += 1;
+        *remaining -= 1;
         let Some(elem_end) = hdr.data_end else {
             break;
         };
@@ -452,24 +471,29 @@ fn parse_info<R: Read + Seek + ?Sized>(
             break;
         }
     }
-    (scale, duration_ticks)
+    Ok((scale, duration_ticks))
 }
 
 fn parse_content_encodings<R: Read + Seek + ?Sized>(
+    format: VideoFormat,
     reader: &mut R,
     start: u64,
     end: u64,
     track: &mut TrackMeta,
-) {
+    remaining: &mut usize,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<()> {
     if reader.seek(SeekFrom::Start(start)).is_err() {
-        return;
+        return Ok(());
     }
     let mut seen = 0usize;
-    while seen < 32 {
+    while seen < 32 && *remaining > 0 {
+        cancel.check()?;
         let Some(hdr) = read_elem_header(reader, end) else {
             break;
         };
         seen += 1;
+        *remaining -= 1;
         let Some(elem_end) = hdr.data_end else {
             break;
         };
@@ -478,7 +502,12 @@ fn parse_content_encodings<R: Read + Seek + ?Sized>(
             let mut saw_encryption = false;
             let mut comp_algo: Option<u64> = None;
             let mut comp_settings = Vec::new();
-            while let Some(ch) = read_elem_header(reader, elem_end) {
+            while *remaining > 0 {
+                cancel.check()?;
+                let Some(ch) = read_elem_header(reader, elem_end) else {
+                    break;
+                };
+                *remaining -= 1;
                 let Some(ce) = ch.data_end else {
                     break;
                 };
@@ -494,7 +523,12 @@ fn parse_content_encodings<R: Read + Seek + ?Sized>(
                     }
                     ID_CONTENT_COMPRESSION => {
                         let mut algo = 0u64; // Matroska default is zlib (0)
-                        while let Some(cc) = read_elem_header(reader, ce) {
+                        while *remaining > 0 {
+                            cancel.check()?;
+                            let Some(cc) = read_elem_header(reader, ce) else {
+                                break;
+                            };
+                            *remaining -= 1;
                             let Some(cce) = cc.data_end else {
                                 break;
                             };
@@ -505,7 +539,13 @@ fn parse_content_encodings<R: Read + Seek + ?Sized>(
                                         algo = v;
                                     }
                                 }
-                                ID_CONTENT_COMP_SETTINGS if clen <= 1_024 => {
+                                ID_CONTENT_COMP_SETTINGS => {
+                                    if clen > 1_024 {
+                                        return Err(ToolkitError::MalformedVideo {
+                                            format,
+                                            reason: "Matroska ContentCompSettings exceeds safety limit.".to_string(),
+                                        });
+                                    }
                                     let mut buf = vec![0u8; clen as usize];
                                     if reader.read_exact(&mut buf).is_ok() {
                                         comp_settings = buf;
@@ -539,29 +579,40 @@ fn parse_content_encodings<R: Read + Seek + ?Sized>(
             break;
         }
     }
+    Ok(())
 }
 
 fn parse_tracks<R: Read + Seek + ?Sized>(
+    format: VideoFormat,
     reader: &mut R,
     start: u64,
     end: u64,
-) -> Vec<TrackMeta> {
+    remaining: &mut usize,
+    cancel: &crate::engines::CancellationToken,
+) -> ToolkitResult<Vec<TrackMeta>> {
     let mut tracks = Vec::new();
     if reader.seek(SeekFrom::Start(start)).is_err() {
-        return tracks;
+        return Ok(tracks);
     }
     let mut seen = 0usize;
-    while seen < 128 {
+    while seen < 128 && *remaining > 0 {
+        cancel.check()?;
         let Some(hdr) = read_elem_header(reader, end) else {
             break;
         };
         seen += 1;
+        *remaining -= 1;
         let Some(elem_end) = hdr.data_end else {
             break;
         };
         if hdr.id == ID_TRACK_ENTRY {
             let mut track = TrackMeta::default();
-            while let Some(ch) = read_elem_header(reader, elem_end) {
+            while *remaining > 0 {
+                cancel.check()?;
+                let Some(ch) = read_elem_header(reader, elem_end) else {
+                    break;
+                };
+                *remaining -= 1;
                 let Some(ce) = ch.data_end else {
                     break;
                 };
@@ -595,14 +646,25 @@ fn parse_tracks<R: Read + Seek + ?Sized>(
                             track.codec_id = id;
                         }
                     }
-                    ID_CODEC_PRIVATE if len <= MAX_CODEC_PRIVATE_BYTES as u64 => {
+                    ID_CODEC_PRIVATE => {
+                        if len > MAX_CODEC_PRIVATE_BYTES as u64 {
+                            return Err(ToolkitError::MalformedVideo {
+                                format,
+                                reason: "Matroska CodecPrivate exceeds safety limit.".to_string(),
+                            });
+                        }
                         let mut buf = vec![0u8; len as usize];
                         if reader.read_exact(&mut buf).is_ok() {
                             track.codec_private = buf;
                         }
                     }
                     ID_VIDEO => {
-                        while let Some(vh) = read_elem_header(reader, ce) {
+                        while *remaining > 0 {
+                            cancel.check()?;
+                            let Some(vh) = read_elem_header(reader, ce) else {
+                                break;
+                            };
+                            *remaining -= 1;
                             let Some(ve) = vh.data_end else {
                                 break;
                             };
@@ -630,7 +692,12 @@ fn parse_tracks<R: Read + Seek + ?Sized>(
                         }
                     }
                     ID_AUDIO => {
-                        while let Some(ah) = read_elem_header(reader, ce) {
+                        while *remaining > 0 {
+                            cancel.check()?;
+                            let Some(ah) = read_elem_header(reader, ce) else {
+                                break;
+                            };
+                            *remaining -= 1;
                             let Some(ae) = ah.data_end else {
                                 break;
                             };
@@ -656,7 +723,8 @@ fn parse_tracks<R: Read + Seek + ?Sized>(
                                 }
                                 ID_BIT_DEPTH => {
                                     track.bit_depth = read_uint_be(reader, alen)
-                                        .and_then(|v| u8::try_from(v).ok());
+                                        .and_then(|v| u8::try_from(v).ok())
+                                        .filter(|&b| b > 0);
                                 }
                                 _ => {}
                             }
@@ -666,7 +734,15 @@ fn parse_tracks<R: Read + Seek + ?Sized>(
                         }
                     }
                     ID_CONTENT_ENCODINGS => {
-                        parse_content_encodings(reader, ch.data_start, ce, &mut track);
+                        parse_content_encodings(
+                            format,
+                            reader,
+                            ch.data_start,
+                            ce,
+                            &mut track,
+                            remaining,
+                            cancel,
+                        )?;
                     }
                     _ => {}
                 }
@@ -682,7 +758,7 @@ fn parse_tracks<R: Read + Seek + ?Sized>(
             break;
         }
     }
-    tracks
+    Ok(tracks)
 }
 
 fn map_ebml_video_codec(format: VideoFormat, codec_id: &str) -> ToolkitResult<VideoCodecId> {
@@ -835,7 +911,7 @@ fn decode_laced_frame_slices(
                 }
             })?;
             let num_frames = (count_minus1 as usize) + 1;
-            if num_frames > MAX_LACED_FRAMES || !data.len().is_multiple_of(num_frames) {
+            if num_frames > MAX_LACED_FRAMES || data.is_empty() || !data.len().is_multiple_of(num_frames) {
                 return Err(ToolkitError::MalformedVideo {
                     format,
                     reason: "Fixed lacing payload size is not divisible by frame count.".to_string(),
@@ -872,7 +948,14 @@ fn decode_laced_frame_slices(
                     format,
                     reason: "EBML lace size overflow.".to_string(),
                 })?;
-                sizes.push(prev as usize);
+                let first_usize = usize::try_from(prev)
+                    .ok()
+                    .filter(|&sz| sz <= rest.len())
+                    .ok_or_else(|| ToolkitError::MalformedVideo {
+                        format,
+                        reason: "EBML initial lace frame size exceeds block.".to_string(),
+                    })?;
+                sizes.push(first_usize);
 
                 for _ in 1..(num_frames - 1) {
                     let slice = rest.get(cursor..).ok_or_else(|| ToolkitError::MalformedVideo {
@@ -893,13 +976,14 @@ fn decode_laced_frame_slices(
                             reason: "EBML lace delta overflow.".to_string(),
                         }
                     })?;
-                    if prev < 0 {
-                        return Err(ToolkitError::MalformedVideo {
+                    let sz = usize::try_from(prev)
+                        .ok()
+                        .filter(|&s| s <= rest.len())
+                        .ok_or_else(|| ToolkitError::MalformedVideo {
                             format,
-                            reason: "EBML lace produced a negative frame size.".to_string(),
-                        });
-                    }
-                    sizes.push(prev as usize);
+                            reason: "EBML lace produced an invalid frame size.".to_string(),
+                        })?;
+                    sizes.push(sz);
                 }
             }
 
@@ -1126,6 +1210,14 @@ impl VideoDemuxStream for EbmlDemuxStream {
 
             let limit = self.cluster_end.unwrap_or(self.segment_end);
             let Some(hdr) = read_elem_header(self.input.as_mut(), limit) else {
+                if let Some(ce) = self.cluster_end.take() {
+                    if self.input.seek(SeekFrom::Start(ce)).is_err() {
+                        return Err(ToolkitError::MalformedVideo {
+                            format: self.format,
+                            reason: "Failed to advance past Matroska Cluster boundary.".to_string(),
+                        });
+                    }
+                }
                 self.in_cluster = false;
                 continue;
             };
@@ -1137,8 +1229,17 @@ impl VideoDemuxStream for EbmlDemuxStream {
             }
 
             let Some(elem_end) = hdr.data_end else {
-                self.in_cluster = false;
-                continue;
+                if let Some(ce) = self.cluster_end.take() {
+                    if self.input.seek(SeekFrom::Start(ce)).is_err() {
+                        return Err(ToolkitError::MalformedVideo {
+                            format: self.format,
+                            reason: "Failed to advance past unknown-size Cluster child.".to_string(),
+                        });
+                    }
+                    self.in_cluster = false;
+                    continue;
+                }
+                return Ok(None);
             };
             let len = elem_end.saturating_sub(hdr.data_start);
 
@@ -1225,13 +1326,13 @@ fn open_ebml_demuxer(
     let mut seek_jumps = 0usize;
 
     input.seek(SeekFrom::Start(segment_data_start))?;
-    let mut top_seen = 0usize;
-    while top_seen < MAX_EBML_HEADER_ELEMENTS {
+    let mut elem_budget = MAX_EBML_HEADER_ELEMENTS;
+    while elem_budget > 0 {
         ctx.cancel.check()?;
         let Some(hdr) = read_elem_header(input.as_mut(), segment_end) else {
             break;
         };
-        top_seen += 1;
+        elem_budget -= 1;
         if hdr.id == ID_CLUSTER {
             first_cluster_pos = Some(hdr.header_start);
             break;
@@ -1247,16 +1348,31 @@ fn open_ebml_demuxer(
                     elem_end,
                     &mut seek_info_rel,
                     &mut seek_tracks_rel,
-                );
+                    &mut elem_budget,
+                    ctx.cancel,
+                )?;
             }
             ID_INFO => {
-                let (s, d) = parse_info(input.as_mut(), hdr.data_start, elem_end);
+                let (s, d) = parse_info(
+                    input.as_mut(),
+                    hdr.data_start,
+                    elem_end,
+                    &mut elem_budget,
+                    ctx.cancel,
+                )?;
                 timestamp_scale_ns = s;
                 duration_ticks = d;
                 saw_info = true;
             }
             ID_TRACKS => {
-                tracks = parse_tracks(input.as_mut(), hdr.data_start, elem_end);
+                tracks = parse_tracks(
+                    format,
+                    input.as_mut(),
+                    hdr.data_start,
+                    elem_end,
+                    &mut elem_budget,
+                    ctx.cancel,
+                )?;
                 saw_tracks = true;
             }
             _ => {}
@@ -1275,7 +1391,13 @@ fn open_ebml_demuxer(
                         if let Some(hdr) = read_elem_header(input.as_mut(), segment_end) {
                             if hdr.id == ID_INFO {
                                 if let Some(elem_end) = hdr.data_end {
-                                    let (s, d) = parse_info(input.as_mut(), hdr.data_start, elem_end);
+                                    let (s, d) = parse_info(
+                                        input.as_mut(),
+                                        hdr.data_start,
+                                        elem_end,
+                                        &mut elem_budget,
+                                        ctx.cancel,
+                                    )?;
                                     timestamp_scale_ns = s;
                                     duration_ticks = d;
                                 }
@@ -1295,7 +1417,14 @@ fn open_ebml_demuxer(
                         if let Some(hdr) = read_elem_header(input.as_mut(), segment_end) {
                             if hdr.id == ID_TRACKS {
                                 if let Some(elem_end) = hdr.data_end {
-                                    tracks = parse_tracks(input.as_mut(), hdr.data_start, elem_end);
+                                    tracks = parse_tracks(
+                                        format,
+                                        input.as_mut(),
+                                        hdr.data_start,
+                                        elem_end,
+                                        &mut elem_budget,
+                                        ctx.cancel,
+                                    )?;
                                 }
                             }
                         }
@@ -1794,11 +1923,17 @@ impl VideoMuxStream for EbmlMuxStream<'_> {
         let seek_head = build_seek_head(info_offset, tracks_offset, cues_offset);
         let cues = build_cues(&self.cues, clusters_offset);
 
+        const MAX_EBML_SEGMENT_SIZE: u64 = (1u64 << 56) - 2;
         let segment_payload_len = (seek_head.len() as u64)
-            .saturating_add(info.len() as u64)
-            .saturating_add(tracks.len() as u64)
-            .saturating_add(self.staged_clusters_bytes)
-            .saturating_add(cues.len() as u64);
+            .checked_add(info.len() as u64)
+            .and_then(|v| v.checked_add(tracks.len() as u64))
+            .and_then(|v| v.checked_add(self.staged_clusters_bytes))
+            .and_then(|v| v.checked_add(cues.len() as u64))
+            .filter(|&len| len <= MAX_EBML_SEGMENT_SIZE)
+            .ok_or(ToolkitError::VideoOutputTooLarge {
+                format: self.format,
+                max_bytes: MAX_EBML_SEGMENT_SIZE,
+            })?;
 
         self.output.write_all(&ebml_header)?;
         self.output.write_all(&encode_ebml_id(ID_SEGMENT))?;

@@ -210,11 +210,17 @@ pub fn yuv420_from_u16_planes(
                 let v_start = row
                     .checked_mul(v_stride)
                     .ok_or_else(|| malformed_frame("Chroma V row offset overflow."))?;
+                let u_end = u_start
+                    .checked_add(cw)
+                    .ok_or_else(|| malformed_frame("Chroma U row end overflow."))?;
+                let v_end = v_start
+                    .checked_add(cw)
+                    .ok_or_else(|| malformed_frame("Chroma V row end overflow."))?;
                 let u_row = u
-                    .get(u_start..u_start.saturating_add(cw))
+                    .get(u_start..u_end)
                     .ok_or_else(|| malformed_frame("Decoded 4:2:0 U plane is truncated."))?;
                 let v_row = v
-                    .get(v_start..v_start.saturating_add(cw))
+                    .get(v_start..v_end)
                     .ok_or_else(|| malformed_frame("Decoded 4:2:0 V plane is truncated."))?;
                 let dst_start = row * cw;
                 if let (Some(dst_u), Some(dst_v)) = (
@@ -342,24 +348,45 @@ pub fn pack_yuv420_if_strided(frame: &Yuv420Frame) -> ToolkitResult<Cow<'_, Yuv4
         return Ok(Cow::Borrowed(frame));
     }
 
+    if frame.y_stride < w || frame.u_stride < cw || frame.v_stride < cw {
+        return Err(malformed_frame("YUV plane stride is smaller than row width."));
+    }
     let mut packed = Yuv420Frame::new_packed(frame.width, frame.height, frame.pts_us)
         .ok_or_else(|| malformed_frame("YUV frame pack allocation overflow."))?;
     packed.duration_us = frame.duration_us;
     for row in 0..h {
+        let start = row
+            .checked_mul(frame.y_stride)
+            .ok_or_else(|| malformed_frame("YUV Y row offset overflow."))?;
+        let end = start
+            .checked_add(w)
+            .ok_or_else(|| malformed_frame("YUV Y row end overflow."))?;
         let src = frame
             .y_plane
-            .get(row * frame.y_stride..row * frame.y_stride + w)
+            .get(start..end)
             .ok_or_else(|| malformed_frame("YUV Y plane is truncated."))?;
         packed.y_plane[row * w..(row + 1) * w].copy_from_slice(src);
     }
     for row in 0..ch {
+        let u_start = row
+            .checked_mul(frame.u_stride)
+            .ok_or_else(|| malformed_frame("YUV U row offset overflow."))?;
+        let u_end = u_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV U row end overflow."))?;
+        let v_start = row
+            .checked_mul(frame.v_stride)
+            .ok_or_else(|| malformed_frame("YUV V row offset overflow."))?;
+        let v_end = v_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV V row end overflow."))?;
         let u_src = frame
             .u_plane
-            .get(row * frame.u_stride..row * frame.u_stride + cw)
+            .get(u_start..u_end)
             .ok_or_else(|| malformed_frame("YUV U plane is truncated."))?;
         let v_src = frame
             .v_plane
-            .get(row * frame.v_stride..row * frame.v_stride + cw)
+            .get(v_start..v_end)
             .ok_or_else(|| malformed_frame("YUV V plane is truncated."))?;
         packed.u_plane[row * cw..(row + 1) * cw].copy_from_slice(u_src);
         packed.v_plane[row * cw..(row + 1) * cw].copy_from_slice(v_src);
@@ -421,6 +448,9 @@ pub fn yuv420_to_rgba(
     if w == 0 || h == 0 {
         return Err(malformed_frame("YUV frame dimensions must be non-zero."));
     }
+    if frame.y_stride < w || frame.u_stride < cw || frame.v_stride < cw {
+        return Err(malformed_frame("YUV plane stride is smaller than row width."));
+    }
     let out_len = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(4))
@@ -430,17 +460,35 @@ pub fn yuv420_to_rgba(
 
     for y in 0..h {
         let cy = (y >> 1).min(ch - 1);
+        let y_start = y
+            .checked_mul(frame.y_stride)
+            .ok_or_else(|| malformed_frame("YUV Y row offset overflow."))?;
+        let y_end = y_start
+            .checked_add(w)
+            .ok_or_else(|| malformed_frame("YUV Y row end overflow."))?;
+        let u_start = cy
+            .checked_mul(frame.u_stride)
+            .ok_or_else(|| malformed_frame("YUV U row offset overflow."))?;
+        let u_end = u_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV U row end overflow."))?;
+        let v_start = cy
+            .checked_mul(frame.v_stride)
+            .ok_or_else(|| malformed_frame("YUV V row offset overflow."))?;
+        let v_end = v_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV V row end overflow."))?;
         let y_row = frame
             .y_plane
-            .get(y * frame.y_stride..y * frame.y_stride + w)
+            .get(y_start..y_end)
             .ok_or_else(|| malformed_frame("YUV Y plane is truncated."))?;
         let u_row = frame
             .u_plane
-            .get(cy * frame.u_stride..cy * frame.u_stride + cw)
+            .get(u_start..u_end)
             .ok_or_else(|| malformed_frame("YUV U plane is truncated."))?;
         let v_row = frame
             .v_plane
-            .get(cy * frame.v_stride..cy * frame.v_stride + cw)
+            .get(v_start..v_end)
             .ok_or_else(|| malformed_frame("YUV V plane is truncated."))?;
         let dst_off = y * w * 4;
         for (x, &y_val) in y_row.iter().enumerate().take(w) {
@@ -469,6 +517,9 @@ pub fn yuv420_to_rgb24(frame: &Yuv420Frame, matrix: ColorMatrix) -> ToolkitResul
     if w == 0 || h == 0 {
         return Err(malformed_frame("YUV frame dimensions must be non-zero."));
     }
+    if frame.y_stride < w || frame.u_stride < cw || frame.v_stride < cw {
+        return Err(malformed_frame("YUV plane stride is smaller than row width."));
+    }
     let out_len = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(3))
@@ -478,17 +529,35 @@ pub fn yuv420_to_rgb24(frame: &Yuv420Frame, matrix: ColorMatrix) -> ToolkitResul
 
     for y in 0..h {
         let cy = (y >> 1).min(ch - 1);
+        let y_start = y
+            .checked_mul(frame.y_stride)
+            .ok_or_else(|| malformed_frame("YUV Y row offset overflow."))?;
+        let y_end = y_start
+            .checked_add(w)
+            .ok_or_else(|| malformed_frame("YUV Y row end overflow."))?;
+        let u_start = cy
+            .checked_mul(frame.u_stride)
+            .ok_or_else(|| malformed_frame("YUV U row offset overflow."))?;
+        let u_end = u_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV U row end overflow."))?;
+        let v_start = cy
+            .checked_mul(frame.v_stride)
+            .ok_or_else(|| malformed_frame("YUV V row offset overflow."))?;
+        let v_end = v_start
+            .checked_add(cw)
+            .ok_or_else(|| malformed_frame("YUV V row end overflow."))?;
         let y_row = frame
             .y_plane
-            .get(y * frame.y_stride..y * frame.y_stride + w)
+            .get(y_start..y_end)
             .ok_or_else(|| malformed_frame("YUV Y plane is truncated."))?;
         let u_row = frame
             .u_plane
-            .get(cy * frame.u_stride..cy * frame.u_stride + cw)
+            .get(u_start..u_end)
             .ok_or_else(|| malformed_frame("YUV U plane is truncated."))?;
         let v_row = frame
             .v_plane
-            .get(cy * frame.v_stride..cy * frame.v_stride + cw)
+            .get(v_start..v_end)
             .ok_or_else(|| malformed_frame("YUV V plane is truncated."))?;
         let dst_off = y * w * 3;
         for (x, &y_val) in y_row.iter().enumerate().take(w) {

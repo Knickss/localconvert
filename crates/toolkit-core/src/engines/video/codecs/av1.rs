@@ -258,6 +258,14 @@ impl VideoFrameDecoder for Av1FrameDecoder {
         ctx: &VideoConversionContext<'_>,
     ) -> ToolkitResult<Box<dyn VideoFrameDecodeSession>> {
         ctx.cancel.check()?;
+        if ctx.limits.max_pixels == 0 {
+            return Err(ToolkitError::VideoDimensionsTooLarge {
+                width: 0,
+                height: 0,
+                max_dimension: ctx.limits.max_dimension,
+                max_pixels: 0,
+            });
+        }
         let decoder = Av1Decoder::new()
             .with_threads(1)
             .with_max_pixels(ctx.limits.max_pixels);

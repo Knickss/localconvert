@@ -682,6 +682,16 @@ impl VideoConverterRegistry {
         let video_track = container_info
             .video_track
             .ok_or(ToolkitError::NoVideoTrack { format: source })?;
+        if video_track.coded_width > ctx.limits.max_dimension
+            || video_track.coded_height > ctx.limits.max_dimension
+        {
+            return Err(ToolkitError::VideoDimensionsTooLarge {
+                width: video_track.coded_width,
+                height: video_track.coded_height,
+                max_dimension: ctx.limits.max_dimension,
+                max_pixels: ctx.limits.max_pixels,
+            });
+        }
         if video_track.coded_width > 0 && video_track.coded_height > 0 {
             ctx.limits
                 .validate_dimensions(video_track.coded_width, video_track.coded_height)?;

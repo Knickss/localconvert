@@ -286,6 +286,12 @@ impl VideoFrameDecodeSession for RawDibDecodeSession {
                 Ok(vec![frame])
             }
             RawPixelFormat::Yuy2 => {
+                if w < 2 || !w.is_multiple_of(2) {
+                    return Err(ToolkitError::MalformedVideo {
+                        format: VideoFormat::Avi,
+                        reason: "YUY2 frame width must be an even integer >= 2.".to_string(),
+                    });
+                }
                 let row_stride = w.checked_mul(2).ok_or_else(|| ToolkitError::MalformedVideo {
                     format: VideoFormat::Avi,
                     reason: "YUY2 row stride overflow.".to_string(),
@@ -306,7 +312,7 @@ impl VideoFrameDecodeSession for RawDibDecodeSession {
                         reason: "YUY2 output frame allocation overflow.".to_string(),
                     })?;
                 frame.duration_us = packet.duration_us;
-                let cw = w.div_ceil(2);
+                let cw = w / 2;
                 let ch = h.div_ceil(2);
                 for y in 0..h {
                     let src_row = &data[y * row_stride..(y + 1) * row_stride];
@@ -320,9 +326,20 @@ impl VideoFrameDecodeSession for RawDibDecodeSession {
                     let r0 = &data[y0 * row_stride..(y0 + 1) * row_stride];
                     let r1 = &data[y1 * row_stride..(y1 + 1) * row_stride];
                     for cx in 0..cw {
-                        let base = (cx * 4).min(row_stride.saturating_sub(4));
-                        let u_avg = (r0[base + 1] as u16 + r1[base + 1] as u16).div_ceil(2) as u8;
-                        let v_avg = (r0[base + 3] as u16 + r1[base + 3] as u16).div_ceil(2) as u8;
+                        let base = cx * 4;
+                        let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
+                            r0.get(base + 1),
+                            r1.get(base + 1),
+                            r0.get(base + 3),
+                            r1.get(base + 3),
+                        ) else {
+                            return Err(ToolkitError::MalformedVideo {
+                                format: VideoFormat::Avi,
+                                reason: "Truncated YUY2 macro-pixel row.".to_string(),
+                            });
+                        };
+                        let u_avg = (u0 as u16 + u1 as u16).div_ceil(2) as u8;
+                        let v_avg = (v0 as u16 + v1 as u16).div_ceil(2) as u8;
                         frame.u_plane[cy * cw + cx] = u_avg;
                         frame.v_plane[cy * cw + cx] = v_avg;
                     }

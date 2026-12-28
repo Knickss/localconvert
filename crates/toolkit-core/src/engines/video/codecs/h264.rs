@@ -6,8 +6,9 @@ use rusty_h264::{Decoder, Encoder, EncoderConfig, YuvFrame};
 
 use crate::engines::video::frame::{pack_yuv420_if_strided, yuv420_from_strided_u8};
 use crate::engines::video::nal_bitstream::{
-    annexb_sample_to_avcc, avcc_sample_to_annexb, is_annexb_stream, split_annexb_nalus,
-    AvccConfig, H264_NAL_AUD, H264_NAL_IDR, H264_NAL_PPS, H264_NAL_SLICE, H264_NAL_SPS,
+    annexb_sample_to_avcc, avcc_sample_to_annexb, is_annexb_stream, parse_h264_sps,
+    split_annexb_nalus, AvccConfig, H264_NAL_AUD, H264_NAL_IDR, H264_NAL_PPS, H264_NAL_SLICE,
+    H264_NAL_SPS,
 };
 use crate::engines::video::{
     DemuxedPacket, TrackKind, VideoConversionContext, VideoFrameDecodeSession, VideoFrameDecoder,
@@ -79,6 +80,13 @@ impl VideoFrameDecoder for H264FrameDecoder {
         let is_baseline = avcc.as_ref().is_some_and(|a| a.profile_idc == 66);
 
         if let Some(ref cfg) = avcc {
+            for sps in &cfg.sps_list {
+                if let Some(info) = parse_h264_sps(sps) {
+                    ctx.limits.validate_dimensions(info.width, info.height)?;
+                    ctx.limits
+                        .validate_dimensions(info.coded_width, info.coded_height)?;
+                }
+            }
             let params = build_param_set_annexb(cfg);
             if !params.is_empty() {
                 let _ = decoder.decode(&params);
@@ -122,10 +130,19 @@ impl VideoFrameDecodeSession for H264DecodeSession {
         let nalus = split_annexb_nalus(&annexb);
         let mut has_vcl = false;
         let mut is_idr = false;
+        let mut switched_to_baseline = false;
         for nalu in &nalus {
             let nt = nalu[0] & 0x1F;
             if nt == H264_NAL_SPS {
+                if let Some(info) = parse_h264_sps(nalu) {
+                    ctx.limits.validate_dimensions(info.width, info.height)?;
+                    ctx.limits
+                        .validate_dimensions(info.coded_width, info.coded_height)?;
+                }
                 if let Some(&profile) = nalu.get(1) {
+                    if profile == 66 && !self.is_baseline {
+                        switched_to_baseline = true;
+                    }
                     self.is_baseline = profile == 66;
                 }
             } else if nt == H264_NAL_IDR {
@@ -137,7 +154,7 @@ impl VideoFrameDecodeSession for H264DecodeSession {
         }
 
         let mut emitted = Vec::new();
-        if is_idr && !self.reorder.is_empty() {
+        if (is_idr || switched_to_baseline) && !self.reorder.is_empty() {
             emitted.extend(self.drain_sorted());
         }
 
@@ -292,7 +309,8 @@ impl H264EncodeSession {
                 .pending_pts
                 .pop_front()
                 .unwrap_or((self.last_pts_us, Some(self.default_dur_us)));
-            self.last_pts_us = pts_us.saturating_add(dur_opt.unwrap_or(self.default_dur_us) as i64);
+            self.last_pts_us = pts_us
+                .saturating_add(dur_opt.unwrap_or(self.default_dur_us).min(i64::MAX as u64) as i64);
             packets.push(DemuxedPacket {
                 track: TrackKind::Video,
                 pts_us,

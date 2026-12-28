@@ -312,7 +312,10 @@ impl<'a> BitReader<'a> {
         for _ in 0..size {
             if next_scale != 0 {
                 let delta = self.read_se()?;
-                next_scale = (last_scale + delta + 256) % 256;
+                if !(-128..=127).contains(&delta) {
+                    return None;
+                }
+                next_scale = (last_scale + delta).rem_euclid(256);
             }
             if next_scale != 0 {
                 last_scale = next_scale;

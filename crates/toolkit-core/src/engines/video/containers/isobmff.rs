@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusty_aac::{audio_specific_config_bytes, sf_index_for_rate};
 
@@ -17,6 +18,7 @@ use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{AudioCodecSummary, VideoCodecId, VideoFormat};
 
 const MAX_ISOBMFF_BOXES: usize = 4_096;
+const MAX_TRACKS: usize = 32;
 const MAX_TABLE_ENTRIES: usize = 2_000_000;
 const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CODEC_CONFIG_BYTES: usize = 256 * 1024;
@@ -749,15 +751,19 @@ fn parse_audio_stsd<R: Read + Seek + ?Sized>(
         match version {
             0 => (
                 28u64,
-                u16::from_be_bytes([header[16], header[17]]) as u8,
-                Some(u16::from_be_bytes([header[18], header[19]]) as u8),
+                u16::from_be_bytes([header[16], header[17]]).min(u8::MAX as u16) as u8,
+                u8::try_from(u16::from_be_bytes([header[18], header[19]]))
+                    .ok()
+                    .filter(|&b| b > 0),
                 u32::from_be_bytes([header[24], header[25], header[26], header[27]]) >> 16,
                 0u32,
             ),
             1 if to_read >= 44 => (
                 44u64,
-                u16::from_be_bytes([header[16], header[17]]) as u8,
-                Some(u16::from_be_bytes([header[18], header[19]]) as u8),
+                u16::from_be_bytes([header[16], header[17]]).min(u8::MAX as u16) as u8,
+                u8::try_from(u16::from_be_bytes([header[18], header[19]]))
+                    .ok()
+                    .filter(|&b| b > 0),
                 u32::from_be_bytes([header[24], header[25], header[26], header[27]]) >> 16,
                 0u32,
             ),
@@ -1056,6 +1062,7 @@ fn parse_stsz<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
     end: u64,
+    stream_end: u64,
 ) -> ToolkitResult<(u32, Vec<u32>, u64)> {
     let len = end.saturating_sub(start);
     if len < 12 {
@@ -1070,6 +1077,14 @@ fn parse_stsz<R: Read + Seek + ?Sized>(
     let uniform_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
     if uniform_size > 0 {
+        if uniform_size as usize > MAX_PACKET_BYTES
+            || (uniform_size as u128).saturating_mul(count as u128) > stream_end as u128
+        {
+            return Err(ToolkitError::MalformedVideo {
+                format,
+                reason: "Uniform stsz sample size/count exceeds container size.".to_string(),
+            });
+        }
         return Ok((uniform_size, Vec::new(), count));
     }
     if count > MAX_TABLE_ENTRIES as u64 {
@@ -1205,6 +1220,7 @@ fn parse_stbl<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
     end: u64,
+    stream_end: u64,
     boxes_seen: &mut usize,
     hint: &TrackHint,
 ) -> ToolkitResult<(Option<VideoTrackConfig>, Option<AudioTrackConfig>, SampleTable)> {
@@ -1248,7 +1264,8 @@ fn parse_stbl<R: Read + Seek + ?Sized>(
             b"stss" => stss = Some(parse_stss(format, reader, child.payload_start, child.box_end)?),
             b"stsc" => stsc = parse_stsc(format, reader, child.payload_start, child.box_end)?,
             b"stsz" => {
-                let (u, s, c) = parse_stsz(format, reader, child.payload_start, child.box_end)?;
+                let (u, s, c) =
+                    parse_stsz(format, reader, child.payload_start, child.box_end, stream_end)?;
                 uniform_size = u;
                 sample_sizes = s;
                 sample_count = c;
@@ -1293,6 +1310,7 @@ fn parse_trak<R: Read + Seek + ?Sized>(
     reader: &mut R,
     start: u64,
     end: u64,
+    stream_end: u64,
     boxes_seen: &mut usize,
     movie_timescale: u32,
 ) -> ToolkitResult<Option<ParsedTrack>> {
@@ -1399,6 +1417,7 @@ fn parse_trak<R: Read + Seek + ?Sized>(
         reader,
         stbl_start,
         stbl_end,
+        stream_end,
         boxes_seen,
         &hint,
     )?;
@@ -1431,12 +1450,14 @@ fn parse_trak<R: Read + Seek + ?Sized>(
     }))
 }
 
+type SampleDescriptor = (u64, u32, i64, i64, Option<u64>, bool);
+
 #[derive(Debug, Clone)]
 struct SampleCursor {
     kind: TrackKind,
     timescale: u32,
     edit_offset: EditListOffset,
-    table: SampleTable,
+    table: Arc<SampleTable>,
     pcm_frame_bytes: Option<u32>,
     sample_idx: u64,
     // stts state
@@ -1475,7 +1496,7 @@ impl SampleCursor {
             kind: track.kind,
             timescale: track.timescale.max(1),
             edit_offset: track.edit_offset,
-            table,
+            table: Arc::new(table),
             pcm_frame_bytes,
             sample_idx: 0,
             stts_idx: 0,
@@ -1510,13 +1531,23 @@ impl SampleCursor {
         self.offset_in_chunk = 0;
     }
 
-    fn seek_to_keyframe(&mut self, target_us: i64) {
+    fn seek_to_keyframe(
+        &mut self,
+        format: VideoFormat,
+        target_us: i64,
+        cancel: &crate::engines::CancellationToken,
+    ) -> ToolkitResult<()> {
         let mut probe = self.clone();
         probe.reset();
         let mut best: Option<SampleCursor> = None;
+        let mut iter = 0usize;
         while !probe.is_done() {
+            if iter.is_multiple_of(4_096) {
+                cancel.check()?;
+            }
+            iter = iter.wrapping_add(1);
             let snapshot = probe.clone();
-            let Some((_, _, pts_us, _, _, is_keyframe)) = probe.next_descriptor() else {
+            let Some((_, _, pts_us, _, _, is_keyframe)) = probe.next_descriptor(format)? else {
                 break;
             };
             if is_keyframe {
@@ -1532,15 +1563,26 @@ impl SampleCursor {
         } else {
             self.reset();
         }
+        Ok(())
     }
 
-    fn seek_to_dts(&mut self, target_dts_us: i64) {
+    fn seek_to_dts(
+        &mut self,
+        format: VideoFormat,
+        target_dts_us: i64,
+        cancel: &crate::engines::CancellationToken,
+    ) -> ToolkitResult<()> {
         let mut probe = self.clone();
         probe.reset();
         let mut best = probe.clone();
+        let mut iter = 0usize;
         while !probe.is_done() {
+            if iter.is_multiple_of(4_096) {
+                cancel.check()?;
+            }
+            iter = iter.wrapping_add(1);
             let snapshot = probe.clone();
-            let Some((_, _, _, dts_us, _, _)) = probe.next_descriptor() else {
+            let Some((_, _, _, dts_us, _, _)) = probe.next_descriptor(format)? else {
                 break;
             };
             if dts_us <= target_dts_us {
@@ -1550,6 +1592,7 @@ impl SampleCursor {
             }
         }
         *self = best;
+        Ok(())
     }
 
     fn ticks_to_us(&self, ticks: i128) -> i64 {
@@ -1630,17 +1673,21 @@ impl SampleCursor {
         }
     }
 
-    fn next_descriptor(&mut self) -> Option<(u64, u32, i64, i64, Option<u64>, bool)> {
+    fn next_descriptor(&mut self, format: VideoFormat) -> ToolkitResult<Option<SampleDescriptor>> {
         if self.is_done() {
-            return None;
+            return Ok(None);
         }
 
         let spc = self.current_samples_per_chunk();
-        let file_offset = self
-            .table
-            .chunk_offsets
-            .get(self.chunk_idx)?
-            .checked_add(self.offset_in_chunk)?;
+        let Some(chunk_base) = self.table.chunk_offsets.get(self.chunk_idx) else {
+            return Ok(None);
+        };
+        let file_offset = chunk_base.checked_add(self.offset_in_chunk).ok_or_else(|| {
+            ToolkitError::MalformedVideo {
+                format,
+                reason: "Sample chunk offset overflow.".to_string(),
+            }
+        })?;
 
         // Batch uniform-size PCM samples within the same chunk for streaming efficiency.
         let batch_count = if self.pcm_frame_bytes.is_some() {
@@ -1652,18 +1699,32 @@ impl SampleCursor {
                 .get(self.stts_idx)
                 .map(|&(run, _)| run.saturating_sub(self.stts_in_run))
                 .unwrap_or(1);
+            let max_by_bytes = (MAX_PACKET_BYTES as u32)
+                .checked_div(self.table.uniform_sample_size)
+                .unwrap_or(1)
+                .max(1);
             rem_in_chunk
                 .min(rem_total.min(u32::MAX as u64) as u32)
                 .min(stts_rem)
+                .min(max_by_bytes)
                 .clamp(1, MAX_PCM_BATCH_FRAMES)
         } else {
             1
         };
 
         let sample_size = if self.table.uniform_sample_size > 0 {
-            self.table.uniform_sample_size.checked_mul(batch_count)?
+            self.table
+                .uniform_sample_size
+                .checked_mul(batch_count)
+                .ok_or_else(|| ToolkitError::MalformedVideo {
+                    format,
+                    reason: "Uniform PCM sample batch size overflow.".to_string(),
+                })?
         } else {
-            *self.table.sample_sizes.get(self.sample_idx as usize)?
+            match self.table.sample_sizes.get(self.sample_idx as usize) {
+                Some(&sz) => sz,
+                None => return Ok(None),
+            }
         };
 
         let dts_ticks = self.dts_ticks as i128 - self.edit_offset.media_time_ticks as i128;
@@ -1720,7 +1781,14 @@ impl SampleCursor {
             }
         }
 
-        Some((file_offset, sample_size, pts_us, dts_us, duration_us, is_keyframe))
+        Ok(Some((
+            file_offset,
+            sample_size,
+            pts_us,
+            dts_us,
+            duration_us,
+            is_keyframe,
+        )))
     }
 }
 
@@ -1758,7 +1826,7 @@ impl VideoDemuxStream for IsobmffDemuxStream {
         };
         let track = cursor.kind;
         let Some((offset, size, pts_us, dts_us, duration_us, is_keyframe)) =
-            cursor.next_descriptor()
+            cursor.next_descriptor(self.format)?
         else {
             return Ok(None);
         };
@@ -1808,11 +1876,11 @@ impl VideoDemuxStream for IsobmffDemuxStream {
         let Some(video_cursor) = self.video_cursor.as_mut() else {
             return Ok(false);
         };
-        video_cursor.seek_to_keyframe(target_us);
+        video_cursor.seek_to_keyframe(self.format, target_us, ctx.cancel)?;
         if let Some(audio_cursor) = self.audio_cursor.as_mut() {
             // Prime audio decoders ~50 ms before the trim target.
             let audio_target = target_us.saturating_sub(50_000).max(0);
-            audio_cursor.seek_to_dts(audio_target);
+            audio_cursor.seek_to_dts(self.format, audio_target, ctx.cancel)?;
         }
         Ok(true)
     }
@@ -1855,7 +1923,9 @@ pub(crate) fn open_isobmff_demuxer(
     let mut movie_timescale = 1_000u32;
     let mut movie_duration = 0u64;
     let mut saw_mvex = false;
-    let mut tracks = Vec::new();
+    let mut video_track: Option<ParsedTrack> = None;
+    let mut audio_track: Option<ParsedTrack> = None;
+    let mut tracks_seen = 0usize;
     let mut video_track_err: Option<ToolkitError> = None;
 
     input.seek(SeekFrom::Start(moov_start))?;
@@ -1873,16 +1943,37 @@ pub(crate) fn open_isobmff_demuxer(
             b"mvex" => {
                 saw_mvex = true;
             }
-            b"trak" => {
+            b"trak" if tracks_seen < MAX_TRACKS => {
+                tracks_seen += 1;
                 match parse_trak(
                     format,
                     input.as_mut(),
                     child.payload_start,
                     child.box_end,
+                    stream_end,
                     &mut boxes_seen,
                     movie_timescale,
                 ) {
-                    Ok(Some(track)) => tracks.push(track),
+                    Ok(Some(track)) => match track.kind {
+                        TrackKind::Video => {
+                            let replace = match &video_track {
+                                None => true,
+                                Some(existing) => !existing.enabled && track.enabled,
+                            };
+                            if replace {
+                                video_track = Some(track);
+                            }
+                        }
+                        TrackKind::Audio => {
+                            let replace = match &audio_track {
+                                None => true,
+                                Some(existing) => !existing.enabled && track.enabled,
+                            };
+                            if replace {
+                                audio_track = Some(track);
+                            }
+                        }
+                    },
                     Ok(None) => {}
                     Err(err) => {
                         if video_track_err.is_none() {
@@ -1898,34 +1989,10 @@ pub(crate) fn open_isobmff_demuxer(
         }
     }
 
-    let video_idx = tracks
-        .iter()
-        .position(|t| t.kind == TrackKind::Video && t.enabled)
-        .or_else(|| tracks.iter().position(|t| t.kind == TrackKind::Video));
-
-    let Some(v_idx) = video_idx else {
+    let Some(v_track) = video_track else {
         if let Some(err) = video_track_err {
             return Err(err);
         }
-        return Err(ToolkitError::NoVideoTrack { format });
-    };
-
-    let audio_idx = tracks
-        .iter()
-        .position(|t| t.kind == TrackKind::Audio && t.enabled)
-        .or_else(|| tracks.iter().position(|t| t.kind == TrackKind::Audio));
-
-    let mut video_track: Option<ParsedTrack> = None;
-    let mut audio_track: Option<ParsedTrack> = None;
-    for (idx, track) in tracks.into_iter().enumerate() {
-        if idx == v_idx {
-            video_track = Some(track);
-        } else if Some(idx) == audio_idx {
-            audio_track = Some(track);
-        }
-    }
-
-    let Some(v_track) = video_track else {
         return Err(ToolkitError::NoVideoTrack { format });
     };
     if v_track.table.as_ref().is_none_or(SampleTable::is_empty) {
@@ -2276,7 +2343,8 @@ fn prepare_video_tables(
         .copied()
         .min()
         .filter(|&v| v > 0)
-        .unwrap_or(0) as u64;
+        .map(|v| v.clamp(0, i64::MAX as i128) as u64)
+        .unwrap_or(0);
 
     let mut stss = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
@@ -2447,7 +2515,7 @@ fn build_moov_box(
 
 fn build_chunk_offset_box(rel_offsets: &[u64], mdat_data_offset: u64, use_co64: bool) -> Vec<u8> {
     if use_co64 {
-        let mut p = Vec::with_capacity(8 + rel_offsets.len() * 8);
+        let mut p = Vec::with_capacity(8usize.saturating_add(rel_offsets.len().saturating_mul(8)));
         p.extend_from_slice(&0u32.to_be_bytes());
         p.extend_from_slice(&(rel_offsets.len() as u32).to_be_bytes());
         for &rel in rel_offsets {
@@ -2455,7 +2523,7 @@ fn build_chunk_offset_box(rel_offsets: &[u64], mdat_data_offset: u64, use_co64: 
         }
         wrap_box(b"co64", &p)
     } else {
-        let mut p = Vec::with_capacity(8 + rel_offsets.len() * 4);
+        let mut p = Vec::with_capacity(8usize.saturating_add(rel_offsets.len().saturating_mul(4)));
         p.extend_from_slice(&0u32.to_be_bytes());
         p.extend_from_slice(&(rel_offsets.len() as u32).to_be_bytes());
         for &rel in rel_offsets {
@@ -2471,7 +2539,7 @@ fn build_video_trak(
     mdat_data_offset: u64,
     use_co64: bool,
 ) -> Vec<u8> {
-    let use_v1 = tables.duration_ticks > u32::MAX as u64;
+    let use_v1 = tables.duration_ticks > u32::MAX as u64 || tables.first_pts_ticks > i32::MAX as u64;
 
     // tkhd
     let mut tkhd_p = Vec::with_capacity(96);
@@ -2591,7 +2659,7 @@ fn build_video_trak(
     let stsd = wrap_box(b"stsd", &stsd_p);
 
     // stts
-    let mut stts_p = Vec::with_capacity(8 + tables.stts.len() * 8);
+    let mut stts_p = Vec::with_capacity(8usize.saturating_add(tables.stts.len().saturating_mul(8)));
     stts_p.extend_from_slice(&0u32.to_be_bytes());
     stts_p.extend_from_slice(&(tables.stts.len() as u32).to_be_bytes());
     for &(count, delta) in &tables.stts {
@@ -2602,7 +2670,8 @@ fn build_video_trak(
 
     // ctts (emitted only when non-zero CTS offsets exist)
     let ctts = if tables.has_ctts {
-        let mut ctts_p = Vec::with_capacity(8 + tables.ctts.len() * 8);
+        let mut ctts_p =
+            Vec::with_capacity(8usize.saturating_add(tables.ctts.len().saturating_mul(8)));
         ctts_p.push(if tables.ctts_signed { 1 } else { 0 });
         ctts_p.extend_from_slice(&[0u8; 3]);
         ctts_p.extend_from_slice(&(tables.ctts.len() as u32).to_be_bytes());
@@ -2621,7 +2690,8 @@ fn build_video_trak(
 
     // stss
     let stss = if !tables.stss.is_empty() {
-        let mut stss_p = Vec::with_capacity(8 + tables.stss.len() * 4);
+        let mut stss_p =
+            Vec::with_capacity(8usize.saturating_add(tables.stss.len().saturating_mul(4)));
         stss_p.extend_from_slice(&0u32.to_be_bytes());
         stss_p.extend_from_slice(&(tables.stss.len() as u32).to_be_bytes());
         for &idx in &tables.stss {
@@ -2633,7 +2703,8 @@ fn build_video_trak(
     };
 
     // stsc
-    let mut stsc_p = Vec::with_capacity(8 + tables.stsc.len() * 12);
+    let mut stsc_p =
+        Vec::with_capacity(8usize.saturating_add(tables.stsc.len().saturating_mul(12)));
     stsc_p.extend_from_slice(&0u32.to_be_bytes());
     stsc_p.extend_from_slice(&(tables.stsc.len() as u32).to_be_bytes());
     for &(first_chunk, spc) in &tables.stsc {
@@ -2644,7 +2715,8 @@ fn build_video_trak(
     let stsc = wrap_box(b"stsc", &stsc_p);
 
     // stsz
-    let mut stsz_p = Vec::with_capacity(12 + tables.sample_sizes.len() * 4);
+    let mut stsz_p =
+        Vec::with_capacity(12usize.saturating_add(tables.sample_sizes.len().saturating_mul(4)));
     stsz_p.extend_from_slice(&0u32.to_be_bytes());
     stsz_p.extend_from_slice(&0u32.to_be_bytes());
     stsz_p.extend_from_slice(&(tables.sample_sizes.len() as u32).to_be_bytes());
@@ -2808,7 +2880,7 @@ fn build_audio_trak(
     stsd_p.extend_from_slice(&sample_entry);
     let stsd = wrap_box(b"stsd", &stsd_p);
 
-    let mut stts_p = Vec::with_capacity(8 + tables.stts.len() * 8);
+    let mut stts_p = Vec::with_capacity(8usize.saturating_add(tables.stts.len().saturating_mul(8)));
     stts_p.extend_from_slice(&0u32.to_be_bytes());
     stts_p.extend_from_slice(&(tables.stts.len() as u32).to_be_bytes());
     for &(count, delta) in &tables.stts {
@@ -2817,7 +2889,8 @@ fn build_audio_trak(
     }
     let stts = wrap_box(b"stts", &stts_p);
 
-    let mut stsc_p = Vec::with_capacity(8 + tables.stsc.len() * 12);
+    let mut stsc_p =
+        Vec::with_capacity(8usize.saturating_add(tables.stsc.len().saturating_mul(12)));
     stsc_p.extend_from_slice(&0u32.to_be_bytes());
     stsc_p.extend_from_slice(&(tables.stsc.len() as u32).to_be_bytes());
     for &(first_chunk, spc) in &tables.stsc {
@@ -2834,7 +2907,8 @@ fn build_audio_trak(
         stsz_p.extend_from_slice(&(tables.total_pcm_frames.min(u32::MAX as u64) as u32).to_be_bytes());
         wrap_box(b"stsz", &stsz_p)
     } else {
-        let mut stsz_p = Vec::with_capacity(12 + tables.sample_sizes.len() * 4);
+        let mut stsz_p =
+            Vec::with_capacity(12usize.saturating_add(tables.sample_sizes.len().saturating_mul(4)));
         stsz_p.extend_from_slice(&0u32.to_be_bytes());
         stsz_p.extend_from_slice(&0u32.to_be_bytes());
         stsz_p.extend_from_slice(&(tables.sample_sizes.len() as u32).to_be_bytes());
@@ -3007,6 +3081,12 @@ impl VideoMuxStream for IsobmffMuxStream<'_> {
             )
         };
 
+        if moov.len() > u32::MAX as usize {
+            return Err(ToolkitError::VideoOutputTooLarge {
+                format: self.format,
+                max_bytes: u32::MAX as u64,
+            });
+        }
         self.output.write_all(&ftyp)?;
         self.output.write_all(&moov)?;
         if mdat_ext {
@@ -3066,8 +3146,13 @@ fn open_isobmff_muxer<'w>(
             _ => false,
         };
         if !valid_audio {
+            let err_fmt = if format == VideoFormat::Mov {
+                crate::formats::AudioFormat::Mov
+            } else {
+                crate::formats::AudioFormat::Mp4
+            };
             return Err(ToolkitError::UnsupportedAudioCodec {
-                format: crate::formats::AudioFormat::Mp4,
+                format: err_fmt,
                 codec: acfg.codec.label().to_string(),
             });
         }

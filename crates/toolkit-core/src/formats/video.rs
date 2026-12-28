@@ -36,7 +36,9 @@ const IMAGE_ISOBMFF_BRANDS: &[&[u8; 4]] = &[
     b"hevs", b"heim", b"hevm", b"mif1", b"msf1", b"mif2", b"miaf",
 ];
 
-const AUDIO_ONLY_ISOBMFF_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4R "];
+const AUDIO_ONLY_ISOBMFF_BRANDS: &[&[u8; 4]] = &[
+    b"M4A ", b"m4a ", b"M4B ", b"m4b ", b"M4R ", b"m4r ", b"M4P ", b"F4A ", b"F4B ",
+];
 
 const GENERIC_MP4_BRANDS: &[&[u8; 4]] = &[
     b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"hvc1",
@@ -714,7 +716,7 @@ fn scale_to_ms(units: u64, units_per_second: u64) -> u64 {
 }
 
 fn is_gif_header(prefix: &[u8]) -> bool {
-    if prefix.len() < 10 {
+    if prefix.len() < 13 {
         return false;
     }
     if &prefix[0..6] != b"GIF87a" && &prefix[0..6] != b"GIF89a" {
@@ -767,10 +769,26 @@ fn is_flv_header<R: Read + Seek>(
 }
 
 fn is_valid_ts_packet_header(bytes: &[u8]) -> bool {
-    bytes.len() >= 4
-        && bytes[0] == 0x47
-        && (bytes[1] & 0x80) == 0
-        && ((bytes[3] >> 4) & 0x03) != 0b00
+    if bytes.len() < 5 || bytes[0] != 0x47 || (bytes[1] & 0x80) != 0 {
+        return false;
+    }
+    let tsc = (bytes[3] >> 6) & 0x03;
+    if tsc == 0b01 {
+        return false;
+    }
+    let afc = (bytes[3] >> 4) & 0x03;
+    match afc {
+        0b00 => false,
+        0b10 => bytes[4] == 183,
+        0b11 => bytes[4] <= 182,
+        _ => true,
+    }
+}
+
+fn is_pure_printable_ascii(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b))
 }
 
 fn detect_mpeg_ts_sync(prefix: &[u8], total_len: u64) -> Option<(usize, usize)> {
@@ -781,7 +799,7 @@ fn detect_mpeg_ts_sync(prefix: &[u8], total_len: u64) -> Option<(usize, usize)> 
             let mut ok = true;
             for k in 0..TS_MIN_CONSECUTIVE_PACKETS {
                 let pos = offset + k * TS_PACKET_SIZE;
-                if !is_valid_ts_packet_header(&prefix[pos..pos + 4]) {
+                if !is_valid_ts_packet_header(&prefix[pos..pos + 5]) {
                     ok = false;
                     break;
                 }
@@ -796,7 +814,7 @@ fn detect_mpeg_ts_sync(prefix: &[u8], total_len: u64) -> Option<(usize, usize)> 
             let mut ok = true;
             for k in 0..TS_MIN_CONSECUTIVE_PACKETS {
                 let pos = offset + 4 + k * M2TS_PACKET_SIZE;
-                if !is_valid_ts_packet_header(&prefix[pos..pos + 4]) {
+                if !is_valid_ts_packet_header(&prefix[pos..pos + 5]) {
                     ok = false;
                     break;
                 }
@@ -811,10 +829,11 @@ fn detect_mpeg_ts_sync(prefix: &[u8], total_len: u64) -> Option<(usize, usize)> 
         && total_len >= (2 * TS_PACKET_SIZE) as u64
         && total_len.is_multiple_of(TS_PACKET_SIZE as u64)
         && prefix.len() as u64 == total_len
+        && !is_pure_printable_ascii(prefix)
     {
         let packet_count = (total_len as usize) / TS_PACKET_SIZE;
         let all_valid = (0..packet_count)
-            .all(|k| is_valid_ts_packet_header(&prefix[k * TS_PACKET_SIZE..k * TS_PACKET_SIZE + 4]));
+            .all(|k| is_valid_ts_packet_header(&prefix[k * TS_PACKET_SIZE..k * TS_PACKET_SIZE + 5]));
         if all_valid {
             return Some((0, TS_PACKET_SIZE));
         }
@@ -824,11 +843,12 @@ fn detect_mpeg_ts_sync(prefix: &[u8], total_len: u64) -> Option<(usize, usize)> 
         && total_len >= (2 * M2TS_PACKET_SIZE) as u64
         && total_len.is_multiple_of(M2TS_PACKET_SIZE as u64)
         && prefix.len() as u64 == total_len
+        && !is_pure_printable_ascii(prefix)
     {
         let packet_count = (total_len as usize) / M2TS_PACKET_SIZE;
         let all_valid = (0..packet_count).all(|k| {
             let pos = 4 + k * M2TS_PACKET_SIZE;
-            is_valid_ts_packet_header(&prefix[pos..pos + 4])
+            is_valid_ts_packet_header(&prefix[pos..pos + 5])
         });
         if all_valid {
             return Some((0, M2TS_PACKET_SIZE));
@@ -1316,14 +1336,26 @@ fn detect_isobmff_video_format<R: Read + Seek>(
     }
 
     if &major == b"qt  " {
+        let scan = scan_isobmff_header(reader, ftyp_end.max(payload_pos), stream_end);
+        if scan.saw_audio && !scan.saw_video {
+            return None;
+        }
         return Some(VideoFormat::Mov);
     }
 
     if matches!(&major[..3], b"3gp" | b"3g2" | b"3ge" | b"3gg") {
+        let scan = scan_isobmff_header(reader, ftyp_end.max(payload_pos), stream_end);
+        if scan.saw_audio && !scan.saw_video {
+            return None;
+        }
         return Some(VideoFormat::ThreeGp);
     }
 
     if &major == b"f4v " || &major == b"F4V " {
+        let scan = scan_isobmff_header(reader, ftyp_end.max(payload_pos), stream_end);
+        if scan.saw_audio && !scan.saw_video {
+            return None;
+        }
         return Some(VideoFormat::Flv);
     }
 
@@ -1332,13 +1364,16 @@ fn detect_isobmff_video_format<R: Read + Seek>(
         .iter()
         .any(|brand| GENERIC_MP4_BRANDS.contains(&brand));
     let compat_has_qt = compat_brands.iter().any(|brand| brand == b"qt  ");
+    let compat_has_audio_only = compat_brands
+        .iter()
+        .any(|brand| AUDIO_ONLY_ISOBMFF_BRANDS.contains(&brand));
 
     if !major_is_generic && !compat_has_generic && !compat_has_qt {
         return None;
     }
 
     let scan = scan_isobmff_header(reader, ftyp_end.max(payload_pos), stream_end);
-    if scan.saw_audio && !scan.saw_video {
+    if (scan.saw_audio || compat_has_audio_only) && !scan.saw_video {
         return None;
     }
 
@@ -1542,14 +1577,14 @@ fn parse_mvhd_mdhd_timing<R: Read + Seek>(
     }
     let mut header = [0u8; 32];
     let to_read = len.min(header.len() as u64) as usize;
-    read_up_to(reader, &mut header[..to_read]).ok()?;
+    let n = read_up_to(reader, &mut header[..to_read]).ok()?;
 
     let version = header[0];
-    let (timescale, duration) = if version == 0 && to_read >= 20 {
+    let (timescale, duration) = if version == 0 && n >= 20 {
         let ts = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as u64;
         let dur = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as u64;
         (ts, dur)
-    } else if version == 1 && to_read >= 32 {
+    } else if version == 1 && n >= 32 {
         let ts = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as u64;
         let dur = u64::from_be_bytes([
             header[24], header[25], header[26], header[27], header[28], header[29], header[30],
@@ -1579,12 +1614,12 @@ fn parse_tkhd_rotation_and_dims<R: Read + Seek>(
     }
     let mut buf = [0u8; 96];
     let to_read = len.min(buf.len() as u64) as usize;
-    read_up_to(reader, &mut buf[..to_read]).ok()?;
+    let n = read_up_to(reader, &mut buf[..to_read]).ok()?;
 
     let version = buf[0];
     let matrix_offset = match version {
-        0 if to_read >= 84 => 40,
-        1 if to_read >= 96 => 52,
+        0 if n >= 84 => 40,
+        1 if n >= 96 => 52,
         _ => return None,
     };
     let dims_offset = matrix_offset + 36;
@@ -1979,7 +2014,7 @@ fn parse_stts_summary<R: Read + Seek>(
     let mut hdr = [0u8; 8];
     reader.read_exact(&mut hdr).ok()?;
     let entry_count = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    let max_in_box = ((len - 8) / 8) as usize;
+    let max_in_box = ((len - 8) / 8).min(MAX_STTS_ENTRIES as u64) as usize;
     let count = entry_count.min(MAX_STTS_ENTRIES).min(max_in_box);
     if count == 0 {
         return None;
@@ -2136,7 +2171,7 @@ fn parse_avi_hdrl<R: Read + Seek>(
         let next_pos = payload_start.saturating_add(padded_size);
 
         match chunk_id {
-            b"avih" if chunk_size >= 40 => {
+            b"avih" if chunk_size >= 40 && limit_end.saturating_sub(payload_start) >= 40 => {
                 let mut avih = [0u8; 40];
                 if reader.read_exact(&mut avih).is_ok() {
                     let us_per_frame = u32::from_le_bytes([avih[0], avih[1], avih[2], avih[3]]);
@@ -2150,7 +2185,7 @@ fn parse_avi_hdrl<R: Read + Seek>(
                     }
                 }
             }
-            b"LIST" if chunk_size >= 4 => {
+            b"LIST" if chunk_size >= 4 && limit_end.saturating_sub(payload_start) >= 4 => {
                 let mut list_type = [0u8; 4];
                 if reader.read_exact(&mut list_type).is_ok() && &list_type == b"strl" {
                     let strl_end = payload_start.saturating_add(chunk_size).min(limit_end);
@@ -2177,6 +2212,7 @@ fn parse_avi_strl<R: Read + Seek>(
     }
 
     let mut stream_type: Option<[u8; 4]> = None;
+    let mut is_primary_video = false;
 
     for _ in 0..MAX_RIFF_CHUNKS {
         let Ok(pos) = reader.stream_position() else {
@@ -2196,10 +2232,11 @@ fn parse_avi_strl<R: Read + Seek>(
         let next_pos = payload_start.saturating_add(padded_size);
 
         match chunk_id {
-            b"strh" if chunk_size >= 36 => {
+            b"strh" if chunk_size >= 36 && limit_end.saturating_sub(payload_start) >= 36 => {
                 let mut strh = [0u8; 36];
                 if reader.read_exact(&mut strh).is_ok() {
                     stream_type = Some([strh[0], strh[1], strh[2], strh[3]]);
+                    is_primary_video = false;
                     let fcc_handler = [strh[4], strh[5], strh[6], strh[7]];
                     let scale = u32::from_le_bytes([strh[20], strh[21], strh[22], strh[23]]);
                     let rate = u32::from_le_bytes([strh[24], strh[25], strh[26], strh[27]]);
@@ -2207,6 +2244,7 @@ fn parse_avi_strl<R: Read + Seek>(
 
                     if stream_type == Some(*b"vids") && !meta.has_video_track {
                         meta.has_video_track = true;
+                        is_primary_video = true;
                         if scale > 0 && rate > 0 {
                             let fps = (rate as f64) / (scale as f64);
                             if fps.is_finite() && fps > 0.0 && fps <= 240.0 {
@@ -2228,7 +2266,10 @@ fn parse_avi_strl<R: Read + Seek>(
                 }
             }
             b"strf" => {
-                if stream_type == Some(*b"vids") && chunk_size >= 40 {
+                if is_primary_video
+                    && chunk_size >= 40
+                    && limit_end.saturating_sub(payload_start) >= 40
+                {
                     let mut bih = [0u8; 40];
                     if reader.read_exact(&mut bih).is_ok() {
                         let w = i32::from_le_bytes([bih[4], bih[5], bih[6], bih[7]]).unsigned_abs();
@@ -2242,6 +2283,7 @@ fn parse_avi_strl<R: Read + Seek>(
                     }
                 } else if stream_type == Some(*b"auds")
                     && chunk_size >= 2
+                    && limit_end.saturating_sub(payload_start) >= 2
                     && meta.audio_codec.is_none()
                 {
                     let mut tag_bytes = [0u8; 2];
@@ -2332,8 +2374,10 @@ fn probe_gif_header<R: Read + Seek>(
     let mut sum_nonzero_delay_ms: u64 = 0;
     let mut zero_delay_frames: u64 = 0;
     let mut pending_delay_cs: Option<u16> = None;
+    let mut remaining_blocks = MAX_GIF_BLOCKS;
 
-    for _ in 0..MAX_GIF_BLOCKS {
+    while remaining_blocks > 0 {
+        remaining_blocks -= 1;
         let mut introducer = [0u8; 1];
         if reader.read_exact(&mut introducer).is_err() {
             break;
@@ -2351,6 +2395,9 @@ fn probe_gif_header<R: Read + Seek>(
                         break;
                     }
                     let sz = size_byte[0] as usize;
+                    if sz == 0 {
+                        continue;
+                    }
                     if sz >= 4 {
                         let mut gce = [0u8; 4];
                         if reader.read_exact(&mut gce).is_err() {
@@ -2360,11 +2407,11 @@ fn probe_gif_header<R: Read + Seek>(
                         if sz > 4 && reader.seek(SeekFrom::Current((sz - 4) as i64)).is_err() {
                             break;
                         }
-                    } else if sz > 0 && reader.seek(SeekFrom::Current(sz as i64)).is_err() {
+                    } else if reader.seek(SeekFrom::Current(sz as i64)).is_err() {
                         break;
                     }
                 }
-                if !skip_gif_sub_blocks(reader, detected.stream_end) {
+                if !skip_gif_sub_blocks(reader, detected.stream_end, &mut remaining_blocks) {
                     break;
                 }
             }
@@ -2393,7 +2440,7 @@ fn probe_gif_header<R: Read + Seek>(
                 if reader.seek(SeekFrom::Current(1)).is_err() {
                     break;
                 }
-                if !skip_gif_sub_blocks(reader, detected.stream_end) {
+                if !skip_gif_sub_blocks(reader, detected.stream_end, &mut remaining_blocks) {
                     break;
                 }
             }
@@ -2418,8 +2465,13 @@ fn probe_gif_header<R: Read + Seek>(
     meta
 }
 
-fn skip_gif_sub_blocks<R: Read + Seek>(reader: &mut R, stream_end: u64) -> bool {
-    for _ in 0..MAX_GIF_BLOCKS {
+fn skip_gif_sub_blocks<R: Read + Seek>(
+    reader: &mut R,
+    stream_end: u64,
+    remaining_blocks: &mut usize,
+) -> bool {
+    while *remaining_blocks > 0 {
+        *remaining_blocks -= 1;
         let mut len_byte = [0u8; 1];
         if reader.read_exact(&mut len_byte).is_err() {
             return false;
@@ -2517,7 +2569,9 @@ fn probe_flv_header<R: Read + Seek>(
                 meta.has_video_track = true;
                 let read_len = data_size.min(MAX_FLV_VIDEO_TAG_READ_BYTES as u64) as usize;
                 if let Some(buf) = read_exact_bounded(reader, payload_start, read_len) {
-                    let b0 = buf[0];
+                    let Some(&b0) = buf.first() else {
+                        break;
+                    };
                     if (b0 & 0x80) != 0 {
                         // Enhanced-RTMP video header: [1b Ex][3b FrameType][4b PacketType][4B FourCC]
                         if buf.len() >= 5 {
@@ -3002,7 +3056,7 @@ fn probe_ts_header<R: Read + Seek>(
             }
             if let Some(end_pts) = last_pts {
                 let delta = end_pts.wrapping_sub(start_pts) & (PTS_MOD_33 - 1);
-                if delta > 0 {
+                if delta > 0 && delta < PTS_MOD_33 / 2 {
                     meta.duration_ms = Some(delta / 90);
                 }
             }
@@ -3155,20 +3209,22 @@ fn find_annexb_h264_sps(bytes: &[u8]) -> Option<&[u8]> {
         if let Some(&nal_hdr) = bytes.get(nal_start) {
             if (nal_hdr & 0x1F) == 7 {
                 // Find the next start code to bound this SPS NAL unit.
-                let mut end = nal_start + 1;
-                while end + 3 <= bytes.len() {
-                    if bytes[end] == 0
-                        && bytes[end + 1] == 0
-                        && (bytes[end + 2] == 1
-                            || (end + 3 < bytes.len()
-                                && bytes[end + 2] == 0
-                                && bytes[end + 3] == 1))
+                let mut end = bytes.len();
+                let mut scan = nal_start + 1;
+                while scan + 3 <= bytes.len() {
+                    if bytes[scan] == 0
+                        && bytes[scan + 1] == 0
+                        && (bytes[scan + 2] == 1
+                            || (scan + 3 < bytes.len()
+                                && bytes[scan + 2] == 0
+                                && bytes[scan + 3] == 1))
                     {
+                        end = scan;
                         break;
                     }
-                    end += 1;
+                    scan += 1;
                 }
-                return bytes.get(nal_start + 1..end.min(bytes.len()));
+                return bytes.get(nal_start + 1..end);
             }
         }
         i += sc_len;
@@ -3244,7 +3300,10 @@ impl<'a> BitReader<'a> {
         for _ in 0..size {
             if next_scale != 0 {
                 let delta = self.read_se()?;
-                next_scale = (last_scale + delta + 256) % 256;
+                if !(-128..=127).contains(&delta) {
+                    return None;
+                }
+                next_scale = (last_scale + delta).rem_euclid(256);
             }
             if next_scale != 0 {
                 last_scale = next_scale;
@@ -3315,7 +3374,10 @@ pub(crate) fn parse_h264_sps_dimensions_and_fps(sps_payload: &[u8]) -> Option<H2
         let _offset_for_non_ref_pic = br.read_se()?;
         let _offset_for_top_to_bottom = br.read_se()?;
         let num_ref = br.read_ue()?;
-        for _ in 0..num_ref.min(256) {
+        if num_ref > 255 {
+            return None;
+        }
+        for _ in 0..num_ref {
             let _offset = br.read_se()?;
         }
     }

@@ -153,16 +153,21 @@ impl VideoDemuxStream for GifDemuxStream {
             for cx in left..right {
                 let fx = cx - left;
                 let s = src_row_off.saturating_add(fx.saturating_mul(4));
-                let Some(px) = frame.buffer.get(s..s + 4) else {
+                let Some(s_end) = s.checked_add(4) else {
+                    break;
+                };
+                let Some(px) = frame.buffer.get(s..s_end) else {
                     break;
                 };
                 if px[3] != 0 {
                     let d = dst_row_off.saturating_add(cx.saturating_mul(4));
-                    if let Some(dst) = self.canvas.get_mut(d..d + 4) {
-                        dst[0] = px[0];
-                        dst[1] = px[1];
-                        dst[2] = px[2];
-                        dst[3] = 255;
+                    if let Some(d_end) = d.checked_add(4) {
+                        if let Some(dst) = self.canvas.get_mut(d..d_end) {
+                            dst[0] = px[0];
+                            dst[1] = px[1];
+                            dst[2] = px[2];
+                            dst[3] = 255;
+                        }
                     }
                 }
             }
@@ -186,8 +191,10 @@ impl VideoDemuxStream for GifDemuxStream {
                     let dst_row_off = cy.saturating_mul(self.canvas_w).saturating_mul(4);
                     for cx in left..right {
                         let d = dst_row_off.saturating_add(cx.saturating_mul(4));
-                        if let Some(dst) = self.canvas.get_mut(d..d + 4) {
-                            dst.fill(0);
+                        if let Some(d_end) = d.checked_add(4) {
+                            if let Some(dst) = self.canvas.get_mut(d..d_end) {
+                                dst.fill(0);
+                            }
                         }
                     }
                 }

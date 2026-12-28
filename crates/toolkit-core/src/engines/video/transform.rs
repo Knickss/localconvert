@@ -17,6 +17,14 @@ pub fn validate_video_input(
     duration_ms: Option<u64>,
     limits: &VideoSafetyLimits,
 ) -> ToolkitResult<()> {
+    if coded_width > limits.max_dimension || coded_height > limits.max_dimension {
+        return Err(ToolkitError::VideoDimensionsTooLarge {
+            width: coded_width,
+            height: coded_height,
+            max_dimension: limits.max_dimension,
+            max_pixels: limits.max_pixels,
+        });
+    }
     if coded_width > 0 && coded_height > 0 {
         limits.validate_dimensions(coded_width, coded_height)?;
     }
@@ -85,6 +93,9 @@ fn malformed_transform(reason: &str) -> ToolkitError {
 }
 
 fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16) -> ToolkitResult<Vec<u8>> {
+    if stride < w {
+        return Err(malformed_transform("Source plane stride is smaller than width."));
+    }
     let out_len = w
         .checked_mul(h)
         .ok_or_else(|| malformed_transform("Rotated plane buffer overflow."))?;
@@ -92,8 +103,14 @@ fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16)
     match rotation {
         90 => {
             for y in 0..h {
+                let start = y
+                    .checked_mul(stride)
+                    .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+                let end = start
+                    .checked_add(w)
+                    .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
                 let row = src
-                    .get(y * stride..y * stride + w)
+                    .get(start..end)
                     .ok_or_else(|| malformed_transform("Source plane truncated during 90° rotate."))?;
                 let dst_x = h - 1 - y;
                 for (x, &px) in row.iter().enumerate() {
@@ -103,8 +120,14 @@ fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16)
         }
         180 => {
             for y in 0..h {
+                let start = y
+                    .checked_mul(stride)
+                    .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+                let end = start
+                    .checked_add(w)
+                    .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
                 let row = src
-                    .get(y * stride..y * stride + w)
+                    .get(start..end)
                     .ok_or_else(|| malformed_transform("Source plane truncated during 180° rotate."))?;
                 let dst_y = h - 1 - y;
                 let dst_base = dst_y * w;
@@ -115,8 +138,14 @@ fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16)
         }
         270 => {
             for y in 0..h {
+                let start = y
+                    .checked_mul(stride)
+                    .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+                let end = start
+                    .checked_add(w)
+                    .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
                 let row = src
-                    .get(y * stride..y * stride + w)
+                    .get(start..end)
                     .ok_or_else(|| malformed_transform("Source plane truncated during 270° rotate."))?;
                 for (x, &px) in row.iter().enumerate() {
                     let dst_y = w - 1 - x;
@@ -126,8 +155,14 @@ fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16)
         }
         _ => {
             for y in 0..h {
+                let start = y
+                    .checked_mul(stride)
+                    .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+                let end = start
+                    .checked_add(w)
+                    .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
                 let row = src
-                    .get(y * stride..y * stride + w)
+                    .get(start..end)
                     .ok_or_else(|| malformed_transform("Source plane truncated during copy."))?;
                 dst[y * w..(y + 1) * w].copy_from_slice(row);
             }
@@ -138,6 +173,9 @@ fn rotate_plane_u8(src: &[u8], w: usize, h: usize, stride: usize, rotation: u16)
 
 /// Rotates a `Yuv420Frame` clockwise into canonical upright orientation.
 pub fn rotate_yuv420(frame: &Yuv420Frame, rotation_degrees: u16) -> ToolkitResult<Yuv420Frame> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(malformed_transform("YUV frame dimensions must be non-zero."));
+    }
     let rot = normalize_rotation(rotation_degrees);
     if rot == 0 {
         return Ok(pack_yuv420_if_strided(frame)?.into_owned());
@@ -385,6 +423,9 @@ fn resize_plane_u8(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return Err(malformed_transform("Plane resize dimensions must be non-zero."));
     }
+    if src_stride < src_w {
+        return Err(malformed_transform("Source plane stride is smaller than width."));
+    }
     let out_len = dst_w
         .checked_mul(dst_h)
         .ok_or_else(|| malformed_transform("Resized plane buffer overflow."))?;
@@ -392,8 +433,14 @@ fn resize_plane_u8(
 
     if src_w == dst_w && src_h == dst_h {
         for y in 0..src_h {
+            let start = y
+                .checked_mul(src_stride)
+                .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+            let end = start
+                .checked_add(src_w)
+                .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
             let row = src
-                .get(y * src_stride..y * src_stride + src_w)
+                .get(start..end)
                 .ok_or_else(|| malformed_transform("Source plane truncated during resize."))?;
             dst[y * dst_w..(y + 1) * dst_w].copy_from_slice(row);
         }
@@ -406,8 +453,14 @@ fn resize_plane_u8(
         .ok_or_else(|| malformed_transform("Intermediate resize buffer overflow."))?;
     let mut mid = vec![0u8; mid_len];
     for y in 0..src_h {
+        let start = y
+            .checked_mul(src_stride)
+            .ok_or_else(|| malformed_transform("Source plane offset overflow."))?;
+        let end = start
+            .checked_add(src_w)
+            .ok_or_else(|| malformed_transform("Source plane end overflow."))?;
         let src_row = src
-            .get(y * src_stride..y * src_stride + src_w)
+            .get(start..end)
             .ok_or_else(|| malformed_transform("Source plane truncated during horizontal resize."))?;
         let mid_row = &mut mid[y * dst_w..(y + 1) * dst_w];
         resample_axis_1d_into(src_row, src_w, 1, mid_row, dst_w, 1);
@@ -596,23 +649,25 @@ impl FramePacer {
             .map(|e| e.saturating_sub(self.start_us).max(0))
     }
 
-    /// Pushes one decoded display-order frame and returns zero or more paced frames shifted to `t = 0`.
-    pub fn push_frame(&mut self, frame: Yuv420Frame) -> Vec<Yuv420Frame> {
+    /// Streams zero or more paced frames shifted to `t = 0` without cloning frames on CFR gaps.
+    pub fn push_frame_with<F>(&mut self, frame: Yuv420Frame, mut emit: F) -> ToolkitResult<()>
+    where
+        F: FnMut(&Yuv420Frame) -> ToolkitResult<()>,
+    {
         if self.reached_end {
-            return Vec::new();
+            return Ok(());
         }
         if let Some(end_us) = self.end_us {
             if frame.pts_us >= end_us {
                 self.reached_end = true;
-                return Vec::new();
+                return Ok(());
             }
         }
         if frame.pts_us < self.start_us {
             self.pending_pre_start = Some(frame);
-            return Vec::new();
+            return Ok(());
         }
 
-        let mut out = Vec::new();
         let rel_pts_us = frame.pts_us.saturating_sub(self.start_us);
 
         // If the first post-start frame lands late, cover `t = 0` with the last pre-start frame.
@@ -621,14 +676,14 @@ impl FramePacer {
                 if let Some(mut pre) = self.pending_pre_start.take() {
                     pre.pts_us = 0;
                     pre.duration_us = Some(self.frame_duration_us());
+                    self.emitted_count = 1;
+                    emit(&pre)?;
                     if self.cfr {
-                        self.prev_frame = Some(pre.clone());
+                        self.prev_frame = Some(pre);
                         self.next_slot = 1;
                     } else {
                         self.last_vfr_pts_us = Some(0);
                     }
-                    self.emitted_count = 1;
-                    out.push(pre);
                 }
             } else {
                 self.pending_pre_start = None;
@@ -647,8 +702,8 @@ impl FramePacer {
                 emitted.duration_us = Some(self.frame_duration_us());
             }
             self.emitted_count = self.emitted_count.saturating_add(1);
-            out.push(emitted);
-            return out;
+            emit(&emitted)?;
+            return Ok(());
         }
 
         let rel_end = self.rel_end_us();
@@ -657,52 +712,66 @@ impl FramePacer {
             let slot_pts = self.slot_pts_us(self.next_slot);
             if rel_end.is_some_and(|limit| slot_pts >= limit) {
                 self.reached_end = true;
-                return out;
+                return Ok(());
             }
             if rel_pts_us < slot_pts.saturating_add(self.half_slot_us) {
                 break;
             }
-            let Some(mut dup) = self.prev_frame.clone() else {
+            let frame_dur = self.frame_duration_us();
+            let Some(prev) = self.prev_frame.as_mut() else {
                 break;
             };
-            dup.pts_us = slot_pts;
-            dup.duration_us = Some(self.frame_duration_us());
+            prev.pts_us = slot_pts;
+            prev.duration_us = Some(frame_dur);
             self.next_slot = self.next_slot.saturating_add(1);
             self.emitted_count = self.emitted_count.saturating_add(1);
             duplicates += 1;
-            out.push(dup);
+            emit(prev)?;
+        }
+
+        // Resync slot after a pathological PTS jump so subsequent frames do not re-emit 600 copies.
+        if duplicates >= MAX_DUPLICATE_GAP_FRAMES {
+            let slot_pts = self.slot_pts_us(self.next_slot);
+            if rel_pts_us >= slot_pts.saturating_add(self.half_slot_us) {
+                let target_slot = (((rel_pts_us.max(0) as i128)
+                    .saturating_mul(self.fps_milli as i128))
+                    / 1_000_000_000)
+                    .clamp(0, u64::MAX as i128) as u64;
+                self.next_slot = self.next_slot.max(target_slot);
+            }
         }
 
         let slot_pts = self.slot_pts_us(self.next_slot);
         if rel_end.is_some_and(|limit| slot_pts >= limit) {
             self.reached_end = true;
-            return out;
+            return Ok(());
         }
-        self.prev_frame = Some(frame.clone());
+        let mut saved = frame;
         if rel_pts_us.saturating_add(self.half_slot_us) >= slot_pts {
-            let mut emitted = frame;
-            emitted.pts_us = slot_pts;
-            emitted.duration_us = Some(self.frame_duration_us());
+            saved.pts_us = slot_pts;
+            saved.duration_us = Some(self.frame_duration_us());
             self.next_slot = self.next_slot.saturating_add(1);
             self.emitted_count = self.emitted_count.saturating_add(1);
-            out.push(emitted);
+            emit(&saved)?;
         }
-
-        out
+        self.prev_frame = Some(saved);
+        Ok(())
     }
 
     /// Emits a coverage frame at `t = 0` when zero frames have been emitted (e.g., short clips).
-    pub fn flush(&mut self) -> Vec<Yuv420Frame> {
+    pub fn flush_with<F>(&mut self, mut emit: F) -> ToolkitResult<()>
+    where
+        F: FnMut(&Yuv420Frame) -> ToolkitResult<()>,
+    {
         if self.emitted_count > 0 {
-            return Vec::new();
+            return Ok(());
         }
         if let Some(mut pre) = self.pending_pre_start.take().or_else(|| self.prev_frame.take()) {
             pre.pts_us = 0;
             pre.duration_us = Some(self.frame_duration_us());
             self.emitted_count = 1;
-            vec![pre]
-        } else {
-            Vec::new()
+            emit(&pre)?;
         }
+        Ok(())
     }
 }

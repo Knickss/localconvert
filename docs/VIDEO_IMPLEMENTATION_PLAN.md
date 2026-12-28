@@ -33,7 +33,7 @@
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
-| **Phase 8** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.4.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
+| **Phase 8** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.4.0` Production Windows Build | Full Workspace & CI | `[x] Completed` |
 
 ---
 
@@ -456,24 +456,24 @@ Activate the **`Video`** navigation tab in the React frontend (completing all 4 
 Audit every video sniffing, demuxing, muxing, frame-transform, codec, and GIF module for panics and integer/timestamp overflows, add the end-to-end video stress & fuzz hardening test suite, bump the workspace version to **`v0.4.0`**, update `README.md` and bundle metadata for Document + Image + Audio + Video conversion, verify all CI `pr-guardrails`, and build the production fat-LTO Windows `.exe` and NSIS installer with `SHA256SUMS.txt`.
 
 ### Implementation Tasks
-- [ ] **Panic & Arithmetic Overflow Audit (`formats/video.rs` & `engines/video/**`):**
+- [x] **Panic & Arithmetic Overflow Audit (`formats/video.rs` & `engines/video/**`):**
   - Audit every file in `crates/toolkit-core/src/formats/video.rs` and `crates/toolkit-core/src/engines/video/` to confirm **zero** non-test `unwrap()`, `expect()`, `panic!()`, `unreachable!()`, `todo!()`, `unimplemented!()`, `assert!()`, or unchecked slice indexing / unchecked timestamp arithmetic (`pts`/`dts`/box-size additions) on untrusted input bytes.
-- [ ] **End-to-End Stress & Fuzz Hardening Suite (`crates/toolkit-core/tests/video_stress_hardening.rs`):**
+- [x] **End-to-End Stress & Fuzz Hardening Suite (`crates/toolkit-core/tests/video_stress_hardening.rs`):**
   - **Misnamed real-world files:** `.webm` bytes saved as `clip.mp4`, `.ts` segment saved as `stream.mp4`, `.flv` recording saved as `archive.mkv`, `.3gp` saved as `phone.mp4`, animated `.gif` saved as `meme.mp4`, plain text starting with `"Git..."` (`0x47`) saved as `fake.ts` (cleanly rejected), and audio-only `.m4a` saved as `podcast.mp4` (cleanly rejected with `NoVideoTrack`).
   - **Geometry, rotation & odd-dimension stress:** Vertical `90°` and `270°` `tkhd` `.mov` → upright `.webm` / `.gif` / `.avi`; odd-dimension `133 × 99` animated `.gif` → `134 × 100` `MP4` and `WEBM` without chroma panic; silent video transcoding (`has_audio_track == false`) and `mute_audio: true` stripping audio cleanly across all 5 video containers.
   - **Parallel cross-tab output collision & input preservation:** Simultaneous `demo.mkv → MP4` + `demo.mov → MP4` + pre-existing sentinel `demo.mp4` in the same folder produce `demo (1).mp4` and `demo (2).mp4` without touching `demo.mp4` or source files, plus concurrent `Video` (`clip.mp4 → GIF`) + `Image` (`clip.png → GIF`) jobs disambiguating `clip.gif` and `clip (1).gif` cleanly with zero leftover `.localconvert-*.tmp` or staging directories.
   - **Live `JobScheduler` mid-flight cancellation & video concurrency cap:** Submit multiple multi-second `MP4 → WEBM`, `MOV → GIF`, and `AVI → MP4` transcode jobs alongside lightweight `TXT → MD` document jobs, confirming `max_concurrent_video_jobs` bounds active video encoders while document jobs still finish promptly and `cancel_jobs` aborts mid-transcode and purges `TempJobDir` immediately.
   - **Truncated & corrupted byte resilience:** Feed `0`-byte, `4`-byte, half-header, oversized-atom/sample-count, and bit-flipped payloads across all 9 video formats (`MP4`, `MKV`, `WEBM`, `MOV`, `AVI`, `GIF`, `TS`, `FLV`, `3GP`), asserting clean `MalformedVideo` / `NoVideoTrack` / `UnsupportedVideoFormat` errors with zero panics and bounded RAM.
-- [ ] **Bump Workspace Version & Metadata to `0.4.0`:**
+- [x] **Bump Workspace Version & Metadata to `0.4.0`:**
   - Update version from `0.3.0` to `0.4.0` in root `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json` (syncing `Cargo.lock` via `cargo check`).
   - Update package/bundle descriptions in `crates/toolkit-core/Cargo.toml`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` (`shortDescription` and `longDescription`) to cover **Document, Image, Audio, and Video** conversion.
-- [ ] **Update Public `README.md` & Run All CI Guardrail Checks:**
+- [x] **Update Public `README.md` & Run All CI Guardrail Checks:**
   - Update `README.md` for LocalConvert `v0.4.0` (**100% offline, native local document, image, audio, and video converter**):
     - Update release installer filename references to `LocalConvert_0.4.0_x64-setup.exe`.
     - Add a **Supported Video Formats (v0.4 — 9 Formats, 48 Conversion Pairs)** section documenting the 6 Core Two-Way formats (`MP4`, `MKV`, `WEBM`, `MOV`, `AVI`, `GIF`), the 3 Input-Only Rescue formats (`TS`, `FLV`, `3GP`), smart zero-loss stream copy vs pure-Rust transcoding, and built-in offline options (quality/compression presets, `1080p`/`720p`/`480p`/`360p` downscaling, frame-rate capping, sample-accurate clip trimming, audio muting, animated GIF export, automatic mobile rotation normalization, and default metadata/GPS stripping).
     - Update the `Roadmap` footer note to reflect that Document, Image, Audio, and Video converters are all shipped in `v0.4`.
   - Execute the exact guardrail validations from `.github/workflows/ci.yml` (`pr-guardrails`: version sync across `Cargo.toml`/`package.json`/`tauri.conf.json`, offline CSP/capabilities intact, permissive licenses across all `cargo metadata` packages, and zero `tauri`/`winapi`/`windows-sys` in `cargo tree -p toolkit-core --target aarch64-linux-android`).
-- [ ] **Production Windows Release Build & Checksums *(Hold Git Commit/Tag/Push for User Approval)*:**
+- [x] **Production Windows Release Build & Checksums *(Hold Git Commit/Tag/Push for User Approval)*:**
   - Run `npm run tauri build` to compile the fat-LTO standalone `target/release/localconvert.exe` and NSIS `LocalConvert_0.4.0_x64-setup.exe` (note: if running inside an offline sandbox where `tauri-bundler` hits DNS `os error 11001` checking cached NSIS, run `npx tauri bundle --bundles nsis` outside the sandbox after compiling `localconvert.exe` inside the sandbox).
   - Generate `SHA256SUMS.txt` for `LocalConvert_0.4.0_x64-setup.exe` and `localconvert.exe` and record exact byte sizes, size deltas vs `v0.3.0`, and SHA-256 digests in `docs/ARCHITECTURE.md` (Section 7 — Living Agent Log).
   - **Git Safety (`AGENTS.md`):** Do **not** commit, tag `v0.4.0`, push, or run `gh release create` unless explicitly requested by the user.
