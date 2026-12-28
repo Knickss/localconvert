@@ -27,7 +27,7 @@
 | Phase | Title | Primary Layer | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Video Format Registry, Magic-Byte/Container Sniffing, `< 3 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[ ] Pending` |
@@ -200,10 +200,10 @@ Establish the cross-platform video format domain strictly inside `crates/toolkit
 Implement pure-Rust, $O(1)$-memory streaming demuxers and `TempJobDir`-staged muxers for ISOBMFF (**`MP4`**, **`MOV`**, **`3GP`**) and EBML (**`MKV`**, **`WEBM`**), H.264/HEVC NAL bitstream framing helpers (`avcC`/`hvcC` ↔ Annex-B), and the **Smart Lossless Stream-Copy Remuxer** (including hybrid video-stream-copy + audio-transcode when only the audio codec differs).
 
 ### Implementation Tasks
-- [ ] **Implement NAL Bitstream & Parameter-Set Helper (`crates/toolkit-core/src/engines/video/nal_bitstream.rs`):**
+- [x] **Implement NAL Bitstream & Parameter-Set Helper (`crates/toolkit-core/src/engines/video/nal_bitstream.rs`):**
   - Convert H.264 `AVCDecoderConfigurationRecord` (`avcC`) and length-prefixed NALU samples (`nal_length_size` of `1`, `2`, or `4` bytes—never hardcoding `4`!) cleanly to and from Annex-B start-code (`0x00 00 00 01`) byte streams, extracting/injecting `SPS` (`NAL 7`) and `PPS` (`NAL 8`) on IDR keyframes (`NAL 5`).
   - Parse H.264 `SPS` Exp-Golomb fields (profile, level, coded `pic_width`/`pic_height` minus `frame_crop_*` offsets, and optional VUI `num_units_in_tick`/`time_scale`) and basic HEVC `hvcC` ↔ Annex-B (`VPS`/`SPS`/`PPS`) framing with strict bounds checks (zero `unwrap()`).
-- [ ] **Implement Streaming ISOBMFF Video Demuxer & Fast-Start Muxer (`crates/toolkit-core/src/engines/video/containers/isobmff.rs`):**
+- [x] **Implement Streaming ISOBMFF Video Demuxer & Fast-Start Muxer (`crates/toolkit-core/src/engines/video/containers/isobmff.rs`):**
   - **Demuxer (`MP4`, `MOV`, `3GP`):**
     - Flatten sample tables (`stts`, signed & unsigned `ctts`, `stss`, `stsc`, `stsz`/`stz2`, `stco`/`co64`, and single-entry `elst` media-time offset) into a compact streaming cursor yielding interleaved `DemuxedPacket`s in monotonic decode/file-offset order without loading `mdat` into RAM (cap sample-count table allocations safely against corrupt billion-entry headers!).
     - Extract codec configuration payloads (`avcC`, `hvcC`, `vpcC`, `av1C`, `esds` `AudioSpecificConfig`, `dOps` normalized to little-endian `OpusHead` v1) and `tkhd` rotation (`0°`/`90°`/`180°`/`270°`).
@@ -212,14 +212,14 @@ Implement pure-Rust, $O(1)$-memory streaming demuxers and `TempJobDir`-staged mu
     - Stream encoded video (`avc1`) and optional audio (`mp4a` AAC-LC, or `sowt` 16-bit PCM for `MOV`) access units directly to a `StagingFileGuard`-protected payload file in `TempJobDir` while recording compact `PacketIndexEntry` structs (`size: u32`, `pts_us: i64`, `dts_us: i64`, `is_keyframe: bool`, `track: TrackKind`).
     - Finalize output in fast-start order (`ftyp` → `moov` → `mdat`), building `stts`, `ctts` (only emitted when B-frame `pts != dts` offsets exist!), `stss`, `stsc`, `stsz`, and `stco` (automatically upgrading to 64-bit `co64` and 64-bit extended `mdat` size whenever file offsets exceed `u32::MAX`), then streaming the staged `mdat` payload in `64 KiB` cancel-checked chunks.
     - Enforce `strip_metadata: true` by omitting `udta`/`meta` GPS/device/timestamp atoms (`creation_time = 0`, `modification_time = 0`).
-- [ ] **Implement Streaming Matroska / WebM Demuxer & Indexed Muxer (`crates/toolkit-core/src/engines/video/containers/ebml.rs`):**
+- [x] **Implement Streaming Matroska / WebM Demuxer & Indexed Muxer (`crates/toolkit-core/src/engines/video/containers/ebml.rs`):**
   - **Demuxer (`MKV`, `WEBM`):**
     - Stream `Segment` → `Info` / `Tracks` / `Cluster` elements sequentially via bounded VINT readers (following `SeekHead` if `Tracks` lies after `Cluster`), supporting `SimpleBlock` and `BlockGroup` (`Block`), signed `i16` cluster-relative timecodes scaled to microseconds via `TimestampScale`, and all 4 Matroska block lacing modes (no lacing, Xiph, fixed-size, and EBML differential lacing).
     - Check `ContentEncodings` / `ContentEncryption` and return a clear `MalformedVideo` / unsupported encrypted error rather than feeding encrypted bytes to decoders.
   - **Indexed Muxer (`MKV` `DocType = "matroska"` & `WEBM` `DocType = "webm"`):**
     - Stage `Cluster` payloads (starting a new `Cluster` on video keyframes or every `<= 5 seconds` so `i16` relative block timestamps never overflow `±32,767` ticks!) to `TempJobDir` while recording keyframe `CuePoint` offsets.
     - Write `EBMLHeader` → `Segment` → `SeekHead` → `Info` (`MuxingApp = "LocalConvert"` / omitted PII when `strip_metadata == true`) → `Tracks` (`V_MPEG4/ISO/AVC` with `avcC` `CodecPrivate` or `V_VP9`, plus optional `A_OPUS` with `OpusHead`/`CodecDelay`/`SeekPreRoll` or `A_AAC` with `AudioSpecificConfig`) → `64 KiB` cancel-checked `Cluster` stream → trailing `Cues` seek index so output `.mkv`/`.webm` files scrub instantaneously in VLC, mpv, browsers, and Windows Media Player.
-- [ ] **Implement Smart Zero-Loss Remux & Hybrid Audio-Transcode Engine (`crates/toolkit-core/src/engines/video/remux.rs`):**
+- [x] **Implement Smart Zero-Loss Remux & Hybrid Audio-Transcode Engine (`crates/toolkit-core/src/engines/video/remux.rs`):**
   - Determine stream-copy eligibility: `quality == Auto`, `resolution == Original`, `fps == None`, `trim == None`, `rotation_degrees == 0` (or `MP4 ↔ MOV` preserving `tkhd`), and source video codec compatible with target container (`H.264` → `MP4`/`MOV`/`MKV`; `VP9`/`VP8` → `WEBM`/`MKV`).
   - When eligible:
     - Copy video packets with zero pixel re-encoding (converting Annex-B ↔ length-prefixed AVCC if needed and preserving keyframe flags + `PTS`/`DTS`).

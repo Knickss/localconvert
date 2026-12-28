@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,16 @@ use crate::formats::{
     AudioCodecSummary, EngineTier, FormatRole, VideoCodecId, VideoFormat,
 };
 use crate::io::TempJobDir;
+
+pub mod containers;
+pub mod nal_bitstream;
+pub mod remux;
+
+static VIDEO_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_video_stage_seq() -> u64 {
+    VIDEO_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 pub const MIN_VIDEO_FPS: u16 = 1;
 pub const MAX_VIDEO_FPS: u16 = 120;
@@ -469,7 +480,22 @@ impl VideoConverterRegistry {
     }
 
     pub fn with_builtin_engines() -> Self {
-        Self::new()
+        let mut registry = Self::new();
+        registry.register_modern_container_engines();
+        registry
+    }
+
+    pub fn register_modern_container_engines(&mut self) {
+        self.register_demuxer(Arc::new(containers::isobmff::Mp4Demuxer));
+        self.register_demuxer(Arc::new(containers::isobmff::MovDemuxer));
+        self.register_demuxer(Arc::new(containers::isobmff::ThreeGpDemuxer));
+        self.register_demuxer(Arc::new(containers::ebml::MkvDemuxer));
+        self.register_demuxer(Arc::new(containers::ebml::WebmDemuxer));
+
+        let _ = self.register_muxer(Arc::new(containers::isobmff::Mp4Muxer));
+        let _ = self.register_muxer(Arc::new(containers::isobmff::MovMuxer));
+        let _ = self.register_muxer(Arc::new(containers::ebml::MkvMuxer));
+        let _ = self.register_muxer(Arc::new(containers::ebml::WebmMuxer));
     }
 
     pub fn register_demuxer(&mut self, demuxer: Arc<dyn VideoDemuxer>) {
@@ -584,6 +610,48 @@ impl VideoConverterRegistry {
             engine.convert(source, target, input, output, ctx, &mut on_progress)?;
             ctx.cancel.check()?;
             return Ok(());
+        }
+
+        let demuxer = self
+            .demuxers
+            .get(&source)
+            .ok_or(ToolkitError::MissingVideoEngine {
+                source_format: source,
+                target_format: target,
+            })?;
+        let muxer = self
+            .muxers
+            .get(&target)
+            .ok_or(ToolkitError::MissingVideoEngine {
+                source_format: source,
+                target_format: target,
+            })?;
+
+        on_progress(5, "Opening video container…");
+        let mut demux_stream = demuxer.open(input, ctx)?;
+        let container_info = demux_stream.info().clone();
+        let video_track = container_info
+            .video_track
+            .ok_or(ToolkitError::NoVideoTrack { format: source })?;
+        if video_track.coded_width > 0 && video_track.coded_height > 0 {
+            ctx.limits
+                .validate_dimensions(video_track.coded_width, video_track.coded_height)?;
+        }
+        if let Some(duration_ms) = container_info.duration_ms {
+            ctx.limits.validate_duration_ms(duration_ms)?;
+        }
+        ctx.cancel.check()?;
+
+        if remux::can_stream_copy_video(source, target, &video_track, ctx.options) {
+            return remux::remux_stream(
+                source,
+                target,
+                demux_stream.as_mut(),
+                muxer.as_ref(),
+                output,
+                ctx,
+                &mut on_progress,
+            );
         }
 
         Err(ToolkitError::MissingVideoEngine {
@@ -736,7 +804,7 @@ mod tests {
 
     #[test]
     fn registry_rejects_input_only_muxers_and_dispatches_direct_engine() {
-        let mut registry = VideoConverterRegistry::with_builtin_engines();
+        let mut registry = VideoConverterRegistry::new();
         for rescue in VideoFormat::INPUT_ONLY {
             let err = registry
                 .register_muxer(Arc::new(MockMuxer { format: rescue }))
@@ -835,5 +903,34 @@ mod tests {
             )
             .expect_err("canceled");
         assert!(matches!(canceled_err, ToolkitError::Canceled));
+    }
+
+    #[test]
+    fn builtin_registry_wires_modern_containers() {
+        let registry = VideoConverterRegistry::with_builtin_engines();
+        for src in [
+            VideoFormat::Mp4,
+            VideoFormat::Mov,
+            VideoFormat::ThreeGp,
+            VideoFormat::Mkv,
+            VideoFormat::Webm,
+        ] {
+            assert!(registry.has_demuxer(src), "missing demuxer for {src}");
+        }
+        for dst in [
+            VideoFormat::Mp4,
+            VideoFormat::Mov,
+            VideoFormat::Mkv,
+            VideoFormat::Webm,
+        ] {
+            assert!(registry.has_muxer(dst), "missing muxer for {dst}");
+        }
+        for rescue in VideoFormat::INPUT_ONLY {
+            assert!(!registry.has_muxer(rescue), "unexpected muxer for {rescue}");
+        }
+        assert!(registry.can_convert(VideoFormat::Mkv, VideoFormat::Mp4));
+        assert!(registry.can_convert(VideoFormat::Mp4, VideoFormat::Mov));
+        assert!(registry.can_convert(VideoFormat::ThreeGp, VideoFormat::Mp4));
+        assert!(registry.can_convert(VideoFormat::Webm, VideoFormat::Mkv));
     }
 }
