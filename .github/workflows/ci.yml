@@ -108,12 +108,17 @@ jobs:
           targets: aarch64-linux-android
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - run: cargo check --package toolkit-core --target aarch64-linux-android
       - run: cargo clippy --package toolkit-core --target aarch64-linux-android
 
   windows-workspace:
     name: Windows Tests & Lint
     runs-on: windows-latest
+    env:
+      # Disable MSVC PDB debuginfo in dev/test builds to cut link time and multi-GB rust-cache overhead
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -124,6 +129,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - run: npm ci
       # Build frontend first so ../dist exists for tauri::generate_context!()
       - run: npm run build

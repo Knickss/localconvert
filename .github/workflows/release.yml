@@ -22,6 +22,9 @@ jobs:
   release-windows:
     name: Build & Publish Windows Release
     runs-on: windows-latest
+    env:
+      # Disable MSVC PDB debuginfo for the pre-release test/lint step to speed up linking
+      CARGO_PROFILE_DEV_DEBUG: 0
     defaults:
       run:
         shell: pwsh
@@ -39,6 +42,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Tag builds rarely share caches across releases; skip multi-minute upload
+          save-if: false
 
       - name: Install frontend dependencies
         run: npm ci
