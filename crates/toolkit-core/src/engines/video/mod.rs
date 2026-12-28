@@ -482,6 +482,7 @@ impl VideoConverterRegistry {
     pub fn with_builtin_engines() -> Self {
         let mut registry = Self::new();
         registry.register_modern_container_engines();
+        registry.register_legacy_container_engines();
         registry
     }
 
@@ -496,6 +497,14 @@ impl VideoConverterRegistry {
         let _ = self.register_muxer(Arc::new(containers::isobmff::MovMuxer));
         let _ = self.register_muxer(Arc::new(containers::ebml::MkvMuxer));
         let _ = self.register_muxer(Arc::new(containers::ebml::WebmMuxer));
+    }
+
+    pub fn register_legacy_container_engines(&mut self) {
+        self.register_demuxer(Arc::new(containers::avi::AviDemuxer));
+        self.register_demuxer(Arc::new(containers::mpegts::TsDemuxer));
+        self.register_demuxer(Arc::new(containers::flv::FlvDemuxer));
+
+        let _ = self.register_muxer(Arc::new(containers::avi::AviMuxer));
     }
 
     pub fn register_demuxer(&mut self, demuxer: Arc<dyn VideoDemuxer>) {
@@ -932,5 +941,23 @@ mod tests {
         assert!(registry.can_convert(VideoFormat::Mp4, VideoFormat::Mov));
         assert!(registry.can_convert(VideoFormat::ThreeGp, VideoFormat::Mp4));
         assert!(registry.can_convert(VideoFormat::Webm, VideoFormat::Mkv));
+    }
+
+    #[test]
+    fn builtin_registry_wires_legacy_containers() {
+        let registry = VideoConverterRegistry::with_builtin_engines();
+        for src in [VideoFormat::Avi, VideoFormat::Ts, VideoFormat::Flv] {
+            assert!(registry.has_demuxer(src), "missing demuxer for {src}");
+        }
+        assert!(registry.has_muxer(VideoFormat::Avi));
+        assert!(!registry.has_muxer(VideoFormat::Ts));
+        assert!(!registry.has_muxer(VideoFormat::Flv));
+        assert!(!registry.has_muxer(VideoFormat::ThreeGp));
+        assert!(registry.can_convert(VideoFormat::Ts, VideoFormat::Mp4));
+        assert!(registry.can_convert(VideoFormat::Ts, VideoFormat::Mkv));
+        assert!(registry.can_convert(VideoFormat::Ts, VideoFormat::Mov));
+        assert!(registry.can_convert(VideoFormat::Flv, VideoFormat::Mp4));
+        assert!(registry.can_convert(VideoFormat::Flv, VideoFormat::Mkv));
+        assert!(registry.can_convert(VideoFormat::Avi, VideoFormat::Mp4));
     }
 }

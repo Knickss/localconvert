@@ -428,7 +428,7 @@ fn parse_esds_audio_config(esds: &[u8]) -> Option<(u8, Vec<u8>)> {
     Some((oti, asc))
 }
 
-fn parse_aac_asc_rate_channels(asc: &[u8]) -> (Option<u32>, Option<u8>) {
+pub(crate) fn parse_aac_asc_rate_channels(asc: &[u8]) -> (Option<u32>, Option<u8>) {
     const RATES: [u32; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
@@ -1744,7 +1744,7 @@ impl VideoDemuxStream for IsobmffDemuxStream {
     }
 }
 
-fn open_isobmff_demuxer(
+pub(crate) fn open_isobmff_demuxer(
     format: VideoFormat,
     mut input: Box<dyn VideoMediaSource>,
     ctx: &VideoConversionContext<'_>,

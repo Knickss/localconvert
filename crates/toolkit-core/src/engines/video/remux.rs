@@ -44,7 +44,8 @@ const OPUS_MAX_PACKET_FRAMES: usize = 5_760;
 const OPUS_MAX_PACKET_BYTES: usize = 4_000;
 const OPUS_PRE_SKIP: u16 = 312;
 const DEFAULT_REMUX_AUDIO_BITRATE_KBPS: u16 = 192;
-const MAX_ANNEXB_PROBE_PACKETS: usize = 64;
+const MAX_ANNEXB_PROBE_PACKETS: usize = 512;
+const MAX_ANNEXB_PROBE_VIDEO_PACKETS: usize = 64;
 const MAX_CONSECUTIVE_AUDIO_ERRORS: usize = 16;
 
 pub fn is_video_codec_compatible_with_target(codec: &VideoCodecId, target: VideoFormat) -> bool {
@@ -988,28 +989,34 @@ pub fn remux_stream(
     {
         let mut sps_list: Vec<Vec<u8>> = Vec::new();
         let mut pps_list: Vec<Vec<u8>> = Vec::new();
+        let mut video_packets_probed = 0usize;
         for _ in 0..MAX_ANNEXB_PROBE_PACKETS {
             ctx.cancel.check()?;
             let Some(pkt) = demux_stream.next_packet(ctx)? else {
                 break;
             };
-            if pkt.track == TrackKind::Video && is_annexb_stream(&pkt.data) {
-                is_annexb_h264 = true;
-                if let Some(res) = annexb_sample_to_avcc(&pkt.data, nal_length_size, false) {
-                    for s in res.sps_list {
-                        if (s[0] & 0x1F) == H264_NAL_SPS && !sps_list.contains(&s) {
-                            sps_list.push(s);
+            if pkt.track == TrackKind::Video {
+                video_packets_probed += 1;
+                if is_annexb_stream(&pkt.data) {
+                    is_annexb_h264 = true;
+                    if let Some(res) = annexb_sample_to_avcc(&pkt.data, nal_length_size, false) {
+                        for s in res.sps_list {
+                            if (s[0] & 0x1F) == H264_NAL_SPS && !sps_list.contains(&s) {
+                                sps_list.push(s);
+                            }
                         }
-                    }
-                    for p in res.pps_list {
-                        if (p[0] & 0x1F) == H264_NAL_PPS && !pps_list.contains(&p) {
-                            pps_list.push(p);
+                        for p in res.pps_list {
+                            if (p[0] & 0x1F) == H264_NAL_PPS && !pps_list.contains(&p) {
+                                pps_list.push(p);
+                            }
                         }
                     }
                 }
             }
             buffered_packets.push(pkt);
-            if !sps_list.is_empty() && !pps_list.is_empty() {
+            if (!sps_list.is_empty() && !pps_list.is_empty())
+                || video_packets_probed >= MAX_ANNEXB_PROBE_VIDEO_PACKETS
+            {
                 break;
             }
         }

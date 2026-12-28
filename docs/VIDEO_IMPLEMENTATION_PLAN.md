@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Video Format Registry, Magic-Byte/Container Sniffing, `< 3 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
@@ -246,14 +246,14 @@ Implement pure-Rust, $O(1)$-memory streaming demuxers and `TempJobDir`-staged mu
 Complete all binary video container parsers and muxers in `crates/toolkit-core` by implementing the two-way **`AVI`** demuxer/muxer and the input-only **`TS`** (`.ts`/`.mts`/`.m2ts`) and **`FLV`** (`.flv`/`.f4v`) rescue demuxers, connecting `TS` and `FLV` (`H.264 + AAC`) immediately to Phase 2's lossless `MP4`/`MKV`/`MOV` remux fast path.
 
 ### Implementation Tasks
-- [ ] **Implement Two-Way `AVI` Streaming Demuxer & Muxer (`crates/toolkit-core/src/engines/video/containers/avi.rs`):**
+- [x] **Implement Two-Way `AVI` Streaming Demuxer & Muxer (`crates/toolkit-core/src/engines/video/containers/avi.rs`):**
   - **Demuxer:** Parse `RIFF....AVI ` `hdrl` (`avih`, per-stream `strl`/`strh`/`strf` `BITMAPINFOHEADER` and `WAVEFORMATEX`), stream interleaved `##dc`/`##db` video chunks and `##wb` audio chunks from `movi` (supporting OpenDML `AVIX` continuation RIFF chunks and `idx1`/`indx` keyframe flags, plus variable-bitrate MP3/AAC block framing and uncompressed `DIB` bottom-up/top-down RGB/BGR/YUY2 frames).
   - **Muxer:** Stream interleaved `00dc` video frames (`MJPG` primary FourCC for universal zero-codec-pack playback across Windows, macOS, Linux, and OpenCV) and optional `01wb` `16-bit Little-Endian PCM` audio chunks to a `StagingFileGuard`-protected temp file inside `TempJobDir`, enforce the 32-bit `< 4 GiB` RIFF boundary cleanly (`ToolkitError::VideoOutputTooLarge`), write `idx1` keyframe/chunk offsets, back-patch `RIFF`, `avih.dwTotalFrames`, `strh.dwLength`, and `movi` byte sizes, and omit `LIST/INFO` tags when `strip_metadata == true`.
-- [ ] **Implement Input-Only MPEG-TS / BDAV `.m2ts` Rescue Demuxer (`crates/toolkit-core/src/engines/video/containers/mpegts.rs`):**
+- [x] **Implement Input-Only MPEG-TS / BDAV `.m2ts` Rescue Demuxer (`crates/toolkit-core/src/engines/video/containers/mpegts.rs`):**
   - Stream `188`-byte TS packets (and `192`-byte `.m2ts` packets by skipping the 4-byte `TP_extra_header`) with resync tolerance over minor transport dropouts.
   - Parse `PAT` (`PID 0x0000`) → first active program `PMT` (`table_id 0x02`) to discover primary video PID (`0x1B` `H.264`, `0x24` `HEVC`) and primary audio PID (`0x0F` ADTS `AAC`, `0x03`/`0x04` `MP3`; reporting readable `ToolkitError::UnsupportedVideoCodec` on legacy MPEG-2 `0x02`).
   - Reassemble bounded `PES` packets (`0x000001` start code, capped against malformed unbounded PES streams), decode 33-bit `90 kHz` `PTS`/`DTS` timestamps with wrap-around unwrapping (`2^33` ticks ≈ `26.5 hours`) normalized to zero-based `pts_us` / `dts_us`, split Annex-B access units (`AUD` / SPS+IDR detection) and ADTS AAC frames, and plug `H.264 + AAC` TS streams directly into `remux.rs` for instant `TS → MP4 / MKV / MOV` rescue!
-- [ ] **Implement Input-Only `FLV` / `.f4v` Rescue Demuxer (`crates/toolkit-core/src/engines/video/containers/flv.rs`):**
+- [x] **Implement Input-Only `FLV` / `.f4v` Rescue Demuxer (`crates/toolkit-core/src/engines/video/containers/flv.rs`):**
   - If the input is ISOBMFF-based `.f4v` (`ftyp` box), transparently delegate to `containers::isobmff`.
   - For classic/Enhanced `FLV\x01`: stream 11-byte tag headers sequentially (`TagType 18` script data skipped when `strip_metadata == true`):
     - **Video (`TagType 9`):** Support classic `CodecID == 7` (`AVC/H.264`: `AVCPacketType == 0` `avcC` sequence header, `1` NALU payload with 32-bit extended timestamp `DTS` and signed 24-bit `CompositionTime` ms offset `PTS = DTS + CTS`, `2` end-of-sequence) plus Enhanced-RTMP (`IsExHeader` bit `0x80`) FourCC packets (`hvc1`, `vp09`, `av01`). Reject legacy Sorenson `H.263` (`CodecID == 2`) / `VP6` (`CodecID == 4`) cleanly with `ToolkitError::UnsupportedVideoCodec`.
