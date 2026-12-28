@@ -15,6 +15,8 @@ use crate::io::TempJobDir;
 pub mod aac_m4a;
 pub mod aiff;
 pub mod dsp;
+pub mod extract_isobmff;
+pub mod extract_mkv;
 pub mod flac;
 pub mod mp3;
 pub mod ogg_vorbis;
@@ -502,8 +504,15 @@ impl AudioConverterRegistry {
         let mut registry = Self::new();
         registry.register_lossless_engines();
         registry.register_lossy_engines();
-        // Phase 4 registers video-container audio extractors here.
+        registry.register_video_extraction_engines();
         registry
+    }
+
+    pub fn register_video_extraction_engines(&mut self) {
+        self.register_decoder(Arc::new(extract_isobmff::Mp4AudioExtractor));
+        self.register_decoder(Arc::new(extract_isobmff::MovAudioExtractor));
+        self.register_decoder(Arc::new(extract_mkv::MkvAudioExtractor));
+        self.register_decoder(Arc::new(extract_mkv::WebmAudioExtractor));
     }
 
     pub fn register_lossless_engines(&mut self) {

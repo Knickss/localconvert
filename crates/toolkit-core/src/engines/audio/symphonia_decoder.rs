@@ -9,6 +9,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value};
 use symphonia::core::probe::Hint;
+use symphonia::core::units::TimeBase;
 
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::AudioFormat;
@@ -111,6 +112,23 @@ fn apply_revision_tags(revision: &MetadataRevision, tags: &mut AudioTags) {
             Some(StandardTagKey::Genre) if tags.genre.is_none() => {
                 tags.genre = Some(trimmed.to_string());
             }
+            None => match tag.key.to_ascii_uppercase().as_str() {
+                "TITLE" if tags.title.is_none() => tags.title = Some(trimmed.to_string()),
+                "ARTIST" if tags.artist.is_none() => tags.artist = Some(trimmed.to_string()),
+                "ALBUM_ARTIST" | "ALBUMARTIST" if album_artist.is_none() => {
+                    album_artist = Some(trimmed.to_string())
+                }
+                "PERFORMER" if performer.is_none() => performer = Some(trimmed.to_string()),
+                "ALBUM" if tags.album.is_none() => tags.album = Some(trimmed.to_string()),
+                "DATE_RELEASED" | "DATE" | "YEAR" if release_date.is_none() => {
+                    release_date = Some(trimmed.to_string())
+                }
+                "PART_NUMBER" | "TRACKNUMBER" | "TRACK" if tags.track_number.is_none() => {
+                    tags.track_number = Some(trimmed.to_string())
+                }
+                "GENRE" if tags.genre.is_none() => tags.genre = Some(trimmed.to_string()),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -160,6 +178,34 @@ fn codec_bits_per_sample(
         .and_then(|bits| u8::try_from(bits).ok())
         .filter(|&bits| bits > 0)
 }
+
+pub(crate) fn estimate_frames_from_time_base(
+    n_frames: Option<u64>,
+    time_base: Option<TimeBase>,
+    sample_rate_hz: u32,
+) -> Option<u64> {
+    if sample_rate_hz == 0 {
+        return None;
+    }
+    let ticks = n_frames?;
+    match time_base {
+        Some(tb) if tb.denom > 0 => {
+            if tb.numer == 1 && tb.denom == sample_rate_hz {
+                Some(ticks)
+            } else {
+                let scaled = (ticks as u128)
+                    .saturating_mul(tb.numer as u128)
+                    .saturating_mul(sample_rate_hz as u128)
+                    / (tb.denom as u128);
+                Some(scaled.min(u64::MAX as u128) as u64)
+            }
+        }
+        Some(_) => None,
+        None => Some(ticks),
+    }
+}
+
+const PCM_BATCH_TARGET_FRAMES: usize = 1_024;
 
 pub struct SymphoniaDecodeStream {
     source_format: AudioFormat,
@@ -291,8 +337,6 @@ impl SymphoniaDecodeStream {
                 self.info.channels = ch;
             }
 
-            self.pending_samples.clear();
-            self.pending_offset = 0;
             let frames = audio_buffer_ref_to_interleaved_f32(
                 decoded,
                 self.info.channels as usize,
@@ -324,12 +368,24 @@ impl AudioDecodeStream for SymphoniaDecodeStream {
         if self.eof {
             return Ok(None);
         }
-        while self.decode_next_packet(ctx)? {
-            if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
-                return Ok(Some(chunk));
+        let target_frames = PCM_BATCH_TARGET_FRAMES.min(ctx.limits.max_chunk_frames.max(1));
+        while !self.eof {
+            if !self.decode_next_packet(ctx)? {
+                break;
+            }
+            let channels = self.info.channels as usize;
+            if let Some(pending_frames) = self
+                .pending_samples
+                .len()
+                .saturating_sub(self.pending_offset)
+                .checked_div(channels)
+            {
+                if pending_frames >= target_frames {
+                    break;
+                }
             }
         }
-        Ok(None)
+        Ok(self.drain_pending(ctx.limits.max_chunk_frames))
     }
 }
 
@@ -408,8 +464,15 @@ pub(crate) fn open_symphonia_track_stream(
     let sample_rate_hz = codec_params.sample_rate.unwrap_or(0);
     let channels = codec_params
         .channels
-        .and_then(|c| u8::try_from(c.count()).ok())
+        .map(|c| c.count())
+        .or_else(|| codec_params.channel_layout.map(|l| l.into_channels().count()))
+        .and_then(|count| u8::try_from(count).ok())
         .unwrap_or(0);
+    let total_frames = estimate_frames_from_time_base(
+        codec_params.n_frames,
+        codec_params.time_base,
+        sample_rate_hz,
+    );
     let bits_per_sample = codec_bits_per_sample(
         codec_params.codec,
         codec_params.bits_per_sample,
@@ -425,7 +488,7 @@ pub(crate) fn open_symphonia_track_stream(
             source_format: format,
             sample_rate_hz,
             channels,
-            total_frames: codec_params.n_frames,
+            total_frames,
             bits_per_sample,
         },
         tags,
@@ -437,6 +500,7 @@ pub(crate) fn open_symphonia_track_stream(
     };
 
     if stream.info.sample_rate_hz == 0 || stream.info.channels == 0 {
+        let rate_was_missing = stream.info.sample_rate_hz == 0;
         let _ = stream.decode_next_packet(ctx)?;
         if stream.info.sample_rate_hz == 0 || stream.info.channels == 0 {
             return Err(ToolkitError::MalformedAudio {
@@ -444,6 +508,13 @@ pub(crate) fn open_symphonia_track_stream(
                 reason: "Could not determine sample rate or channel count from audio stream."
                     .to_string(),
             });
+        }
+        if rate_was_missing {
+            stream.info.total_frames = estimate_frames_from_time_base(
+                codec_params.n_frames,
+                codec_params.time_base,
+                stream.info.sample_rate_hz,
+            );
         }
     }
 

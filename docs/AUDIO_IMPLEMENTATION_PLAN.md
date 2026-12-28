@@ -29,7 +29,7 @@
 | **Phase 1** | Audio Format Registry, Magic-Byte/Container Sniffing, `< 2 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Streaming $O(1)$-Memory PCM DSP Pipeline (`rubato` Resampling & Channel Mixing) & Lossless Codecs (`WAV`, `AIFF`, `FLAC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 7** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.3.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
@@ -264,7 +264,7 @@ Implement pure-Rust two-way decoding, encoding, and standards-compliant containe
 Complete all **12 formats (`88` of `88` conversion pairs)** in `crates/toolkit-core` by adding pure-Rust audio-track extraction readers for **`MP4`**, **`MOV`**, **`MKV`**, and **`WEBM`** containers—demuxing only the audio stream while skipping all video frames—with clear typed errors for silent/video-only files.
 
 ### Implementation Tasks
-- [ ] **Implement ISOBMFF / QuickTime Video Audio-Track Extractor (`MP4` & `MOV` in `crates/toolkit-core/src/engines/audio/extract_isobmff.rs`):**
+- [x] **Implement ISOBMFF / QuickTime Video Audio-Track Extractor (`MP4` & `MOV` in `crates/toolkit-core/src/engines/audio/extract_isobmff.rs`):**
   - Open `.mp4`, `.m4v`, `.mov`, and `.qt` containers via `symphonia` (`isomp4`), inspect `FormatReader::tracks()`, ignore all video/subtitle/timecode tracks without allocating video decoders, and select the primary/default audio track (`CODEC_TYPE_NULL` video tracks skipped).
   - If the container is valid `MP4`/`MOV` but contains **zero audio tracks** (e.g., silent screen recording or muted GIF-to-MP4 clip), return `ToolkitError::NoAudioTrack { format }` immediately!
   - Route extracted audio packets by codec ID:
@@ -272,13 +272,13 @@ Complete all **12 formats (`88` of `88` conversion pairs)** in `crates/toolkit-c
     - `ALAC`, `MP3`, `FLAC`, `PCM` (`lpcm`/`sowt`/`twos`/`in24`/`fl32` common in iPhone/macOS `.mov` recordings), and `ADPCM`: decode via `symphonia` codecs.
     - `Opus` (`Opus` box inside `.mp4`/`.mov`): decode via `rusty-opus`.
     - Unknown/proprietary audio track codec (e.g., Dolby `ac-3` / `ec-3`): return `ToolkitError::UnsupportedAudioCodec { format, codec }` with a clear human-readable codec name.
-- [ ] **Implement Matroska / WebM Audio-Track Extractor (`MKV` & `WEBM` in `crates/toolkit-core/src/engines/audio/extract_mkv.rs`):**
+- [x] **Implement Matroska / WebM Audio-Track Extractor (`MKV` & `WEBM` in `crates/toolkit-core/src/engines/audio/extract_mkv.rs`):**
   - Open `.mkv`, `.mka`, and `.webm` containers via `symphonia` (`mkv`), select the default (or first supported) audio track while skipping all `V_VP8`/`V_VP9`/`V_AV1`/`V_MPEG4/*` video packets at the demuxer level, and return `ToolkitError::NoAudioTrack { format }` when no audio track exists.
   - Route audio packets by Matroska/WebM codec:
     - `A_OPUS` (`CODEC_TYPE_OPUS` — the primary audio codec in `.webm` browser recordings and modern `.mkv` files!): parse `CodecPrivate` (`OpusHead`) + track `CodecDelay`/`SeekPreRoll` and decode packets via `rusty-opus`!
     - `A_AAC`: decode via `rusty_aac` using `CodecPrivate` `AudioSpecificConfig`.
     - `A_VORBIS`, `A_FLAC`, `A_MPEG/L3` (`MP3`), and `A_PCM/*`: decode via `symphonia` / `rusty_vorbis` / `rusty_flac` / `rusty_mp3`.
-- [ ] **Register `MP4`, `MOV`, `MKV`, and `WEBM` Readers in `AudioConverterRegistry::with_builtin_engines()`:**
+- [x] **Register `MP4`, `MOV`, `MKV`, and `WEBM` Readers in `AudioConverterRegistry::with_builtin_engines()`:**
   - Pipe extracted `PcmChunk` streams directly through Phase 2's `AudioDspPipeline` (automatically folding `5.1` / `7.1` movie audio tracks down to `Stereo` or `Mono` and resampling cleanly!) into any of the 8 core audio encoders.
   - Confirm `AudioConverterRegistry::with_builtin_engines()` satisfies `can_convert` for all **88** pairs in `AudioCapabilityMatrix::default()`.
 

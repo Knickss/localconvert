@@ -15,8 +15,10 @@ use crate::formats::AudioFormat;
 
 use super::dsp::sanitize_finite;
 use super::mp3::{build_id3v24_tag, skip_id3v2_and_read_tags};
-use super::opus::{OpusHeadInfo, RawOpusPacketDecoder};
-use super::symphonia_decoder::{open_symphonia_track_stream, probe_symphonia_format};
+use super::opus::{open_container_opus_stream, ContainerOpusConfig};
+use super::symphonia_decoder::{
+    estimate_frames_from_time_base, open_symphonia_track_stream, probe_symphonia_format,
+};
 use super::{
     next_audio_stage_seq, stream_copy_with_cancel, AudioBitDepth, AudioChannelMode,
     AudioConversionContext, AudioConversionOptions, AudioDecodeStream, AudioDecoder,
@@ -32,7 +34,6 @@ const M4A_SAMPLES_PER_CHUNK: u32 = 64;
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
 const MAX_ADTS_FRAME_BYTES: usize = 8_191;
 const MAX_ADTS_BUFFER_BYTES: usize = 256 * 1024;
-const OPUS_MAX_PACKET_FRAMES: usize = 5_760;
 
 pub struct AacDecoder;
 pub struct AacEncoder;
@@ -324,6 +325,14 @@ impl AudioDecoder for AacDecoder {
     }
 }
 
+pub(crate) struct ContainerAacConfig {
+    pub(crate) total_frames_hint: Option<u64>,
+    pub(crate) enforce_frame_limit: bool,
+    pub(crate) priming_delay_samples: u64,
+    pub(crate) fallback_sample_rate_hz: Option<u32>,
+    pub(crate) fallback_channels: Option<u8>,
+}
+
 struct AacPacketDecodeStream {
     source_format: AudioFormat,
     format_reader: Box<dyn FormatReader>,
@@ -332,6 +341,7 @@ struct AacPacketDecodeStream {
     container_sample_rate: u32,
     raw_delay: u64,
     raw_n_frames: Option<u64>,
+    enforce_frame_limit: bool,
     remaining_delay: u64,
     emitted_frames: u64,
     target_total_frames: Option<u64>,
@@ -462,13 +472,23 @@ impl AacPacketDecodeStream {
                         self.info.sample_rate_hz = decoded.sample_rate;
                         self.info.channels = ch;
                         // Scale container priming/length when HE-AAC SBR doubles output rate.
-                        let scale_num = decoded.sample_rate as u128;
-                        let scale_den = self.container_sample_rate.max(decoded.sample_rate) as u128;
+                        let (scale_num, scale_den) = if self.container_sample_rate > 0
+                            && decoded.sample_rate > self.container_sample_rate
+                        {
+                            (decoded.sample_rate as u128, self.container_sample_rate as u128)
+                        } else {
+                            (1u128, 1u128)
+                        };
                         self.remaining_delay = scale_for_sbr(self.raw_delay, scale_num, scale_den);
-                        self.target_total_frames = self
+                        let scaled_total = self
                             .raw_n_frames
                             .map(|v| scale_for_sbr(v, scale_num, scale_den));
-                        self.info.total_frames = self.target_total_frames;
+                        self.target_total_frames = self
+                            .enforce_frame_limit
+                            .then_some(scaled_total)
+                            .flatten()
+                            .filter(|&n| n > 0);
+                        self.info.total_frames = scaled_total;
                     }
                     self.decoded_any_frame = true;
                     self.consecutive_errors = 0;
@@ -528,13 +548,18 @@ pub(crate) fn open_aac_packet_stream(
     track_id: u32,
     codec_params: CodecParameters,
     tags: AudioTags,
+    config: ContainerAacConfig,
     ctx: &AudioConversionContext<'_>,
 ) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
     ctx.cancel.check()?;
-    let container_sample_rate = codec_params.sample_rate.unwrap_or(0);
+    let container_sample_rate = codec_params
+        .sample_rate
+        .or(config.fallback_sample_rate_hz)
+        .unwrap_or(0);
     let container_channels = codec_params
         .channels
         .and_then(|c| u16::try_from(c.count()).ok())
+        .or_else(|| config.fallback_channels.map(u16::from))
         .unwrap_or(2);
 
     let decoder = if let Some(extra) = codec_params.extra_data.as_deref().filter(|b| !b.is_empty()) {
@@ -567,8 +592,9 @@ pub(crate) fn open_aac_packet_stream(
         track_id,
         decoder,
         container_sample_rate,
-        raw_delay: codec_params.delay.unwrap_or(0) as u64,
-        raw_n_frames: codec_params.n_frames,
+        raw_delay: config.priming_delay_samples,
+        raw_n_frames: config.total_frames_hint,
+        enforce_frame_limit: config.enforce_frame_limit,
         remaining_delay: 0,
         emitted_frames: 0,
         target_total_frames: None,
@@ -576,7 +602,7 @@ pub(crate) fn open_aac_packet_stream(
             source_format,
             sample_rate_hz: container_sample_rate,
             channels: u8::try_from(container_channels).unwrap_or(2),
-            total_frames: codec_params.n_frames,
+            total_frames: config.total_frames_hint,
             bits_per_sample: None,
         },
         tags,
@@ -600,187 +626,6 @@ pub(crate) fn open_aac_packet_stream(
     Ok(Box::new(stream))
 }
 
-struct ContainerOpusDecodeStream {
-    source_format: AudioFormat,
-    format_reader: Box<dyn FormatReader>,
-    track_id: u32,
-    decoder: RawOpusPacketDecoder,
-    remaining_pre_skip: u64,
-    emitted_frames: u64,
-    target_total_frames: Option<u64>,
-    info: AudioStreamInfo,
-    tags: AudioTags,
-    decode_scratch: Vec<f32>,
-    pending_samples: Vec<f32>,
-    pending_offset: usize,
-    decoded_any_frame: bool,
-    consecutive_errors: usize,
-    eof: bool,
-}
-
-impl ContainerOpusDecodeStream {
-    fn open(
-        source_format: AudioFormat,
-        format_reader: Box<dyn FormatReader>,
-        track_id: u32,
-        codec_params: CodecParameters,
-        tags: AudioTags,
-    ) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
-        let channels = codec_params
-            .channels
-            .and_then(|c| u8::try_from(c.count()).ok())
-            .unwrap_or(2)
-            .max(1);
-        let head = if let Some(extra) = codec_params
-            .extra_data
-            .as_deref()
-            .filter(|b| b.starts_with(b"OpusHead"))
-        {
-            super::opus::parse_opus_head(extra, source_format)?
-        } else {
-            OpusHeadInfo {
-                channels,
-                pre_skip: codec_params.delay.unwrap_or(0).min(u16::MAX as u32) as u16,
-                input_sample_rate: codec_params.sample_rate.unwrap_or(48_000),
-                output_gain_q78: 0,
-                mapping_family: 0,
-                raw_head: Vec::new(),
-            }
-        };
-        let decoder = RawOpusPacketDecoder::from_head(&head, source_format)?;
-        Ok(Box::new(Self {
-            source_format,
-            format_reader,
-            track_id,
-            decoder,
-            remaining_pre_skip: head.pre_skip as u64,
-            emitted_frames: 0,
-            target_total_frames: codec_params.n_frames,
-            info: AudioStreamInfo {
-                source_format,
-                sample_rate_hz: 48_000,
-                channels: head.channels,
-                total_frames: codec_params.n_frames,
-                bits_per_sample: None,
-            },
-            tags,
-            decode_scratch: vec![0.0f32; OPUS_MAX_PACKET_FRAMES * (head.channels as usize)],
-            pending_samples: Vec::new(),
-            pending_offset: 0,
-            decoded_any_frame: false,
-            consecutive_errors: 0,
-            eof: false,
-        }))
-    }
-
-    fn drain_pending(&mut self, max_frames: usize) -> Option<PcmChunk> {
-        let channels = self.info.channels as usize;
-        if channels == 0 {
-            return None;
-        }
-        let avail_samples = self.pending_samples.len().saturating_sub(self.pending_offset);
-        let avail_frames = avail_samples / channels;
-        if avail_frames == 0 {
-            return None;
-        }
-        let take_frames = avail_frames.min(max_frames.max(1));
-        let start = self.pending_offset;
-        let end = start + take_frames * channels;
-        let slice = self.pending_samples[start..end].to_vec();
-        self.pending_offset = end;
-        if self.pending_offset >= self.pending_samples.len() {
-            self.pending_samples.clear();
-            self.pending_offset = 0;
-        }
-        PcmChunk::new_interleaved(slice, channels)
-    }
-}
-
-impl AudioDecodeStream for ContainerOpusDecodeStream {
-    fn stream_info(&self) -> &AudioStreamInfo {
-        &self.info
-    }
-
-    fn tags(&self) -> &AudioTags {
-        &self.tags
-    }
-
-    fn next_chunk(&mut self, ctx: &AudioConversionContext<'_>) -> ToolkitResult<Option<PcmChunk>> {
-        if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
-            return Ok(Some(chunk));
-        }
-        while !self.eof {
-            ctx.cancel.check()?;
-            let packet = match self.format_reader.next_packet() {
-                Ok(pkt) => pkt,
-                Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => {
-                    self.eof = true;
-                    break;
-                }
-                Err(SymphoniaError::ResetRequired) => continue,
-                Err(err) => {
-                    return Err(ToolkitError::MalformedAudio {
-                        format: self.source_format,
-                        reason: err.to_string(),
-                    });
-                }
-            };
-            if packet.track_id() != self.track_id {
-                continue;
-            }
-            let frames = match self
-                .decoder
-                .decode_into(packet.buf(), &mut self.decode_scratch)
-            {
-                Ok(n) => n,
-                Err(err) => {
-                    self.consecutive_errors += 1;
-                    if !self.decoded_any_frame
-                        || self.consecutive_errors > MAX_CONSECUTIVE_DECODE_ERRORS
-                    {
-                        return Err(ToolkitError::MalformedAudio {
-                            format: self.source_format,
-                            reason: format!("Opus decode error: {err}"),
-                        });
-                    }
-                    continue;
-                }
-            };
-            self.decoded_any_frame = true;
-            self.consecutive_errors = 0;
-            let mut start_frame = 0usize;
-            let mut end_frame = frames;
-            if self.remaining_pre_skip > 0 {
-                let skip = (self.remaining_pre_skip as usize).min(end_frame);
-                start_frame += skip;
-                self.remaining_pre_skip -= skip as u64;
-            }
-            if let Some(limit) = self.target_total_frames {
-                let remaining = limit.saturating_sub(self.emitted_frames);
-                let avail = end_frame.saturating_sub(start_frame) as u64;
-                if avail > remaining {
-                    end_frame = start_frame + remaining as usize;
-                    self.eof = true;
-                }
-            }
-            if end_frame > start_frame {
-                let ch = self.info.channels as usize;
-                self.emitted_frames += (end_frame - start_frame) as u64;
-                self.pending_samples = self.decode_scratch[start_frame * ch..end_frame * ch]
-                    .iter()
-                    .copied()
-                    .map(sanitize_finite)
-                    .collect();
-                self.pending_offset = 0;
-                if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
-                    return Ok(Some(chunk));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
 impl AudioDecoder for M4aDecoder {
     fn format(&self) -> AudioFormat {
         AudioFormat::M4a
@@ -802,10 +647,54 @@ impl AudioDecoder for M4aDecoder {
                 format: AudioFormat::M4a,
             })?;
 
+        let fallback_channels = codec_params
+            .channels
+            .map(|c| c.count())
+            .or_else(|| codec_params.channel_layout.map(|l| l.into_channels().count()))
+            .and_then(|c| u8::try_from(c).ok());
+
         if codec_params.codec == CODEC_TYPE_AAC {
-            open_aac_packet_stream(AudioFormat::M4a, format_reader, track_id, codec_params, tags, ctx)
+            let total_frames_hint = estimate_frames_from_time_base(
+                codec_params.n_frames,
+                codec_params.time_base,
+                codec_params.sample_rate.unwrap_or(0),
+            );
+            open_aac_packet_stream(
+                AudioFormat::M4a,
+                format_reader,
+                track_id,
+                codec_params.clone(),
+                tags,
+                ContainerAacConfig {
+                    total_frames_hint,
+                    enforce_frame_limit: true,
+                    priming_delay_samples: codec_params.delay.unwrap_or(0) as u64,
+                    fallback_sample_rate_hz: codec_params.sample_rate,
+                    fallback_channels,
+                },
+                ctx,
+            )
         } else if codec_params.codec == CODEC_TYPE_OPUS {
-            ContainerOpusDecodeStream::open(AudioFormat::M4a, format_reader, track_id, codec_params, tags)
+            let total_frames_hint = estimate_frames_from_time_base(
+                codec_params.n_frames,
+                codec_params.time_base,
+                48_000,
+            );
+            open_container_opus_stream(
+                AudioFormat::M4a,
+                format_reader,
+                track_id,
+                codec_params,
+                tags,
+                ContainerOpusConfig {
+                    is_isobmff_dops: true,
+                    codec_delay_samples: None,
+                    total_frames_hint,
+                    enforce_frame_limit: true,
+                    fallback_channels: fallback_channels.unwrap_or(2),
+                },
+                ctx,
+            )
         } else {
             open_symphonia_track_stream(
                 AudioFormat::M4a,

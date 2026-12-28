@@ -1,17 +1,20 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use rusty_mp3::{
     encoder_header, snap_bitrate, Error as Mp3Error, Mp3Decoder as RustyMp3Decoder,
     Mp3Encoder as RustyMp3Encoder, Mp3EncoderConfig,
 };
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatReader;
 
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::AudioFormat;
 
 use super::dsp::sanitize_finite;
-use super::symphonia_decoder::open_symphonia_stream;
+use super::symphonia_decoder::{estimate_frames_from_time_base, open_symphonia_stream};
 use super::{
     next_audio_stage_seq, stream_copy_with_cancel, AudioBitDepth, AudioChannelMode,
     AudioConversionContext, AudioConversionOptions, AudioDecodeStream, AudioDecoder,
@@ -578,6 +581,218 @@ impl AudioDecoder for Mp3Decoder {
 
         open_symphonia_stream(AudioFormat::Mp3, input, fallback_tags, ctx)
     }
+}
+
+struct ContainerMpegDecodeStream {
+    source_format: AudioFormat,
+    format_reader: Box<dyn FormatReader>,
+    track_id: u32,
+    decoder: RustyMp3Decoder,
+    codec_params: CodecParameters,
+    info: AudioStreamInfo,
+    tags: AudioTags,
+    pending_samples: Vec<f32>,
+    pending_offset: usize,
+    decoded_any_frame: bool,
+    consecutive_errors: usize,
+    saw_first_frame: bool,
+    input_eof: bool,
+    decoder_eof: bool,
+}
+
+impl ContainerMpegDecodeStream {
+    fn drain_pending(&mut self, max_frames: usize) -> Option<PcmChunk> {
+        let channels = self.info.channels as usize;
+        if channels == 0 {
+            return None;
+        }
+        let avail_samples = self.pending_samples.len().saturating_sub(self.pending_offset);
+        let avail_frames = avail_samples / channels;
+        if avail_frames == 0 {
+            return None;
+        }
+        let take_frames = avail_frames.min(max_frames.max(1));
+        let start = self.pending_offset;
+        let end = start + take_frames * channels;
+        let slice = self.pending_samples[start..end].to_vec();
+        self.pending_offset = end;
+        if self.pending_offset >= self.pending_samples.len() {
+            self.pending_samples.clear();
+            self.pending_offset = 0;
+        }
+        PcmChunk::new_interleaved(slice, channels)
+    }
+
+    fn fill_next_frame(&mut self, ctx: &AudioConversionContext<'_>) -> ToolkitResult<bool> {
+        loop {
+            ctx.cancel.check()?;
+            match self.decoder.next_frame() {
+                Ok(frame) => {
+                    self.consecutive_errors = 0;
+                    if frame.channels == 0 || frame.sample_rate == 0 || frame.samples.is_empty() {
+                        continue;
+                    }
+                    if !self.saw_first_frame {
+                        self.saw_first_frame = true;
+                        let Ok(ch) = u8::try_from(frame.channels) else {
+                            return Err(ToolkitError::MalformedAudio {
+                                format: self.source_format,
+                                reason: format!("Invalid channel count: {}.", frame.channels),
+                            });
+                        };
+                        self.info.sample_rate_hz = frame.sample_rate;
+                        self.info.channels = ch;
+                        self.info.total_frames = estimate_frames_from_time_base(
+                            self.codec_params.n_frames,
+                            self.codec_params.time_base,
+                            frame.sample_rate,
+                        );
+                    }
+                    self.decoded_any_frame = true;
+                    self.pending_samples.clear();
+                    self.pending_offset = 0;
+                    self.pending_samples
+                        .extend(frame.samples.into_iter().map(sanitize_finite));
+                    return Ok(true);
+                }
+                Err(Mp3Error::Again) => {
+                    if self.input_eof {
+                        self.decoder.flush();
+                        continue;
+                    }
+                    match self.format_reader.next_packet() {
+                        Ok(packet) => {
+                            if packet.track_id() == self.track_id && !packet.buf().is_empty() {
+                                self.decoder.push(packet.buf());
+                            }
+                        }
+                        Err(SymphoniaError::IoError(err))
+                            if err.kind() == ErrorKind::UnexpectedEof =>
+                        {
+                            self.input_eof = true;
+                            self.decoder.flush();
+                        }
+                        Err(SymphoniaError::ResetRequired) => continue,
+                        Err(SymphoniaError::DecodeError(msg)) => {
+                            self.consecutive_errors += 1;
+                            if !self.decoded_any_frame
+                                || self.consecutive_errors > MAX_CONSECUTIVE_DECODE_ERRORS
+                            {
+                                return Err(ToolkitError::MalformedAudio {
+                                    format: self.source_format,
+                                    reason: msg.to_string(),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            return Err(ToolkitError::MalformedAudio {
+                                format: self.source_format,
+                                reason: err.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(Mp3Error::Eof) => {
+                    self.decoder_eof = true;
+                    return Ok(false);
+                }
+                Err(err) => {
+                    self.consecutive_errors += 1;
+                    if !self.decoded_any_frame
+                        || self.consecutive_errors > MAX_CONSECUTIVE_DECODE_ERRORS
+                    {
+                        return Err(ToolkitError::MalformedAudio {
+                            format: self.source_format,
+                            reason: format!("MPEG audio decode error: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AudioDecodeStream for ContainerMpegDecodeStream {
+    fn stream_info(&self) -> &AudioStreamInfo {
+        &self.info
+    }
+
+    fn tags(&self) -> &AudioTags {
+        &self.tags
+    }
+
+    fn next_chunk(&mut self, ctx: &AudioConversionContext<'_>) -> ToolkitResult<Option<PcmChunk>> {
+        if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
+            return Ok(Some(chunk));
+        }
+        if self.decoder_eof {
+            return Ok(None);
+        }
+        while self.fill_next_frame(ctx)? {
+            if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn open_mpeg_packet_stream(
+    source_format: AudioFormat,
+    format_reader: Box<dyn FormatReader>,
+    track_id: u32,
+    codec_params: CodecParameters,
+    tags: AudioTags,
+    ctx: &AudioConversionContext<'_>,
+) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+    ctx.cancel.check()?;
+    let sample_rate_hz = codec_params.sample_rate.unwrap_or(0);
+    let channels = codec_params
+        .channels
+        .map(|c| c.count())
+        .or_else(|| codec_params.channel_layout.map(|l| l.into_channels().count()))
+        .and_then(|count| u8::try_from(count).ok())
+        .unwrap_or(0);
+    let total_frames = estimate_frames_from_time_base(
+        codec_params.n_frames,
+        codec_params.time_base,
+        sample_rate_hz,
+    );
+
+    let mut stream = ContainerMpegDecodeStream {
+        source_format,
+        format_reader,
+        track_id,
+        decoder: RustyMp3Decoder::new(),
+        codec_params,
+        info: AudioStreamInfo {
+            source_format,
+            sample_rate_hz,
+            channels,
+            total_frames,
+            bits_per_sample: None,
+        },
+        tags,
+        pending_samples: Vec::new(),
+        pending_offset: 0,
+        decoded_any_frame: false,
+        consecutive_errors: 0,
+        saw_first_frame: false,
+        input_eof: false,
+        decoder_eof: false,
+    };
+
+    if !stream.fill_next_frame(ctx)?
+        || stream.info.sample_rate_hz == 0
+        || stream.info.channels == 0
+    {
+        return Err(ToolkitError::MalformedAudio {
+            format: source_format,
+            reason: "Could not decode any valid MPEG audio frame from container.".to_string(),
+        });
+    }
+
+    Ok(Box::new(stream))
 }
 
 fn nearest_rate(target: u32, candidates: &[u32]) -> u32 {

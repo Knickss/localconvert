@@ -6,6 +6,9 @@ use ogg::reading::PacketReader;
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use rusty_opus::multistream::{ChannelLayout, OpusMSDecoder};
 use rusty_opus::{Application, OpusDecoder as RustyOpusDecoder, OpusEncoder as RustyOpusEncoder};
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatReader;
 
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::AudioFormat;
@@ -126,6 +129,107 @@ pub(crate) fn parse_opus_head(packet: &[u8], format: AudioFormat) -> ToolkitResu
         output_gain_q78,
         mapping_family,
         raw_head: packet.to_vec(),
+    })
+}
+
+pub(crate) fn parse_isobmff_opus_head(
+    packet: &[u8],
+    format: AudioFormat,
+) -> ToolkitResult<OpusHeadInfo> {
+    if packet.len() < 19 || &packet[0..8] != b"OpusHead" {
+        return Err(ToolkitError::MalformedAudio {
+            format,
+            reason: "Missing or truncated ISOBMFF Opus dOps configuration.".to_string(),
+        });
+    }
+    if packet[8] != 0 {
+        return parse_opus_head(packet, format);
+    }
+
+    let channels = packet[9];
+    if channels == 0 {
+        return Err(ToolkitError::MalformedAudio {
+            format,
+            reason: "Opus dOps declares zero channels.".to_string(),
+        });
+    }
+    let pre_skip = u16::from_be_bytes([packet[10], packet[11]]);
+    let input_sample_rate = u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]);
+    let output_gain_q78 = i16::from_be_bytes([packet[16], packet[17]]);
+    let mapping_family = packet[18];
+
+    match mapping_family {
+        0 => {
+            if channels > 2 {
+                return Err(ToolkitError::MalformedAudio {
+                    format,
+                    reason: format!(
+                        "Opus mapping family 0 only supports 1-2 channels (got {channels})."
+                    ),
+                });
+            }
+        }
+        1 | 255 => {
+            if mapping_family == 1 && channels > 8 {
+                return Err(ToolkitError::MalformedAudio {
+                    format,
+                    reason: format!(
+                        "Opus mapping family 1 only supports 1-8 channels (got {channels})."
+                    ),
+                });
+            }
+            let min_len = 21usize.saturating_add(channels as usize);
+            if packet.len() < min_len {
+                return Err(ToolkitError::MalformedAudio {
+                    format,
+                    reason: "Opus dOps channel mapping table is truncated.".to_string(),
+                });
+            }
+            let stream_count = packet[19] as usize;
+            let coupled_count = packet[20] as usize;
+            if stream_count == 0 || coupled_count > stream_count {
+                return Err(ToolkitError::MalformedAudio {
+                    format,
+                    reason: "Opus dOps stream/coupled counts are invalid.".to_string(),
+                });
+            }
+            let decoded = stream_count.saturating_add(coupled_count);
+            if packet[21..min_len]
+                .iter()
+                .any(|&m| m != 255 && (m as usize) >= decoded)
+            {
+                return Err(ToolkitError::MalformedAudio {
+                    format,
+                    reason: "Opus dOps channel mapping entry out of range.".to_string(),
+                });
+            }
+        }
+        other => {
+            return Err(ToolkitError::UnsupportedAudioCodec {
+                format,
+                codec: format!("Opus mapping family {other}"),
+            });
+        }
+    }
+
+    // Normalize big-endian ISO BMFF dOps into RFC 7845 little-endian OpusHead v1.
+    let mut raw_head = Vec::with_capacity(packet.len());
+    raw_head.extend_from_slice(b"OpusHead");
+    raw_head.push(1);
+    raw_head.push(channels);
+    raw_head.extend_from_slice(&pre_skip.to_le_bytes());
+    raw_head.extend_from_slice(&input_sample_rate.to_le_bytes());
+    raw_head.extend_from_slice(&output_gain_q78.to_le_bytes());
+    raw_head.push(mapping_family);
+    raw_head.extend_from_slice(&packet[19..]);
+
+    Ok(OpusHeadInfo {
+        channels,
+        pre_skip,
+        input_sample_rate,
+        output_gain_q78,
+        mapping_family,
+        raw_head,
     })
 }
 
@@ -291,7 +395,7 @@ impl RawOpusPacketDecoder {
     }
 }
 
-fn remap_vorbis_surround_to_itu(samples: &mut [f32], channels: usize) {
+pub(crate) fn remap_vorbis_surround_to_itu(samples: &mut [f32], channels: usize) {
     // Remap RFC 7845 mapping family 1 Vorbis order to ITU/WAVE order in place.
     match channels {
         3 => {
@@ -694,6 +798,299 @@ pub(crate) fn open_ogg_opus_stream(
             sample_rate_hz: OPUS_SAMPLE_RATE_HZ,
             channels: head.channels,
             total_frames,
+            bits_per_sample: None,
+        },
+        tags,
+        decode_scratch: vec![0.0f32; OPUS_MAX_PACKET_FRAMES * (head.channels as usize)],
+        pending_samples: Vec::new(),
+        pending_offset: 0,
+        decoded_any_frame: false,
+        consecutive_errors: 0,
+        eof: false,
+    }))
+}
+
+pub(crate) struct ContainerOpusConfig {
+    pub(crate) is_isobmff_dops: bool,
+    pub(crate) codec_delay_samples: Option<u64>,
+    pub(crate) total_frames_hint: Option<u64>,
+    pub(crate) enforce_frame_limit: bool,
+    pub(crate) fallback_channels: u8,
+}
+
+struct ContainerOpusDecodeStream {
+    source_format: AudioFormat,
+    format_reader: Box<dyn FormatReader>,
+    track_id: u32,
+    decoder: RawOpusPacketDecoder,
+    mapping_family: u8,
+    output_gain: f32,
+    remaining_pre_skip: u64,
+    emitted_frames: u64,
+    target_total_frames: Option<u64>,
+    info: AudioStreamInfo,
+    tags: AudioTags,
+    decode_scratch: Vec<f32>,
+    pending_samples: Vec<f32>,
+    pending_offset: usize,
+    decoded_any_frame: bool,
+    consecutive_errors: usize,
+    eof: bool,
+}
+
+impl ContainerOpusDecodeStream {
+    fn drain_pending(&mut self, max_frames: usize) -> Option<PcmChunk> {
+        let channels = self.info.channels as usize;
+        if channels == 0 {
+            return None;
+        }
+        let avail_samples = self.pending_samples.len().saturating_sub(self.pending_offset);
+        let avail_frames = avail_samples / channels;
+        if avail_frames == 0 {
+            return None;
+        }
+        let take_frames = avail_frames.min(max_frames.max(1));
+        let start = self.pending_offset;
+        let end = start + take_frames * channels;
+        let slice = self.pending_samples[start..end].to_vec();
+        self.pending_offset = end;
+        if self.pending_offset >= self.pending_samples.len() {
+            self.pending_samples.clear();
+            self.pending_offset = 0;
+        }
+        PcmChunk::new_interleaved(slice, channels)
+    }
+}
+
+impl AudioDecodeStream for ContainerOpusDecodeStream {
+    fn stream_info(&self) -> &AudioStreamInfo {
+        &self.info
+    }
+
+    fn tags(&self) -> &AudioTags {
+        &self.tags
+    }
+
+    fn next_chunk(&mut self, ctx: &AudioConversionContext<'_>) -> ToolkitResult<Option<PcmChunk>> {
+        if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
+            return Ok(Some(chunk));
+        }
+        while !self.eof {
+            ctx.cancel.check()?;
+            let packet = match self.format_reader.next_packet() {
+                Ok(pkt) => pkt,
+                Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.eof = true;
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => continue,
+                Err(SymphoniaError::DecodeError(msg)) => {
+                    self.consecutive_errors += 1;
+                    if !self.decoded_any_frame
+                        || self.consecutive_errors > MAX_CONSECUTIVE_DECODE_ERRORS
+                    {
+                        return Err(ToolkitError::MalformedAudio {
+                            format: self.source_format,
+                            reason: msg.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    return Err(ToolkitError::MalformedAudio {
+                        format: self.source_format,
+                        reason: err.to_string(),
+                    });
+                }
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            if packet.buf().is_empty() {
+                continue;
+            }
+            let frames = match self
+                .decoder
+                .decode_into(packet.buf(), &mut self.decode_scratch)
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    self.consecutive_errors += 1;
+                    if !self.decoded_any_frame
+                        || self.consecutive_errors > MAX_CONSECUTIVE_DECODE_ERRORS
+                    {
+                        return Err(ToolkitError::MalformedAudio {
+                            format: self.source_format,
+                            reason: format!("Opus decode error: {err}"),
+                        });
+                    }
+                    continue;
+                }
+            };
+            self.decoded_any_frame = true;
+            self.consecutive_errors = 0;
+
+            let mut start_frame = 0usize;
+            let mut end_frame = frames;
+            if self.remaining_pre_skip > 0 {
+                let skip = (self.remaining_pre_skip as usize).min(end_frame);
+                start_frame += skip;
+                self.remaining_pre_skip -= skip as u64;
+            }
+            if let Some(limit) = self.target_total_frames {
+                let remaining = limit.saturating_sub(self.emitted_frames);
+                if remaining == 0 {
+                    self.eof = true;
+                    break;
+                }
+                let avail = end_frame.saturating_sub(start_frame) as u64;
+                if avail > remaining {
+                    end_frame = start_frame + remaining as usize;
+                    self.eof = true;
+                }
+            }
+            if end_frame > start_frame {
+                let ch = self.info.channels as usize;
+                self.emitted_frames = self
+                    .emitted_frames
+                    .saturating_add((end_frame - start_frame) as u64);
+                let mut slice = self.decode_scratch[start_frame * ch..end_frame * ch].to_vec();
+                if self.mapping_family == 1 && ch >= 3 {
+                    remap_vorbis_surround_to_itu(&mut slice, ch);
+                }
+                let gain = self.output_gain;
+                if (gain - 1.0).abs() > f32::EPSILON {
+                    for sample in &mut slice {
+                        *sample = sanitize_finite(*sample * gain);
+                    }
+                } else {
+                    for sample in &mut slice {
+                        *sample = sanitize_finite(*sample);
+                    }
+                }
+                self.pending_samples = slice;
+                self.pending_offset = 0;
+                if let Some(chunk) = self.drain_pending(ctx.limits.max_chunk_frames) {
+                    return Ok(Some(chunk));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn open_container_opus_stream(
+    source_format: AudioFormat,
+    format_reader: Box<dyn FormatReader>,
+    track_id: u32,
+    codec_params: CodecParameters,
+    tags: AudioTags,
+    config: ContainerOpusConfig,
+    ctx: &AudioConversionContext<'_>,
+) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+    ctx.cancel.check()?;
+    let fallback_ch = config.fallback_channels.max(1);
+    let head = if let Some(extra) = codec_params.extra_data.as_deref().filter(|b| !b.is_empty()) {
+        if config.is_isobmff_dops {
+            parse_isobmff_opus_head(extra, source_format)?
+        } else if extra.starts_with(b"OpusHead") {
+            parse_opus_head(extra, source_format)?
+        } else {
+            return Err(ToolkitError::MalformedAudio {
+                format: source_format,
+                reason: "Opus track CodecPrivate does not start with OpusHead.".to_string(),
+            });
+        }
+    } else if fallback_ch <= 2 {
+        let pre_skip = codec_params.delay.unwrap_or(0).min(u16::MAX as u32) as u16;
+        let input_sample_rate = codec_params.sample_rate.unwrap_or(OPUS_SAMPLE_RATE_HZ);
+        let mut raw_head = Vec::with_capacity(19);
+        raw_head.extend_from_slice(b"OpusHead");
+        raw_head.push(1);
+        raw_head.push(fallback_ch);
+        raw_head.extend_from_slice(&pre_skip.to_le_bytes());
+        raw_head.extend_from_slice(&input_sample_rate.to_le_bytes());
+        raw_head.extend_from_slice(&0i16.to_le_bytes());
+        raw_head.push(0);
+        OpusHeadInfo {
+            channels: fallback_ch,
+            pre_skip,
+            input_sample_rate,
+            output_gain_q78: 0,
+            mapping_family: 0,
+            raw_head,
+        }
+    } else {
+        let layout = ChannelLayout::surround(fallback_ch as usize, 1).map_err(|err| {
+            ToolkitError::MalformedAudio {
+                format: source_format,
+                reason: format!("Unsupported fallback Opus surround channel count ({fallback_ch}): {err}"),
+            }
+        })?;
+        let pre_skip = codec_params.delay.unwrap_or(0).min(u16::MAX as u32) as u16;
+        let input_sample_rate = codec_params.sample_rate.unwrap_or(OPUS_SAMPLE_RATE_HZ);
+        let mut raw_head = Vec::with_capacity(21 + layout.mapping.len());
+        raw_head.extend_from_slice(b"OpusHead");
+        raw_head.push(1);
+        raw_head.push(fallback_ch);
+        raw_head.extend_from_slice(&pre_skip.to_le_bytes());
+        raw_head.extend_from_slice(&input_sample_rate.to_le_bytes());
+        raw_head.extend_from_slice(&0i16.to_le_bytes());
+        raw_head.push(1);
+        raw_head.push(layout.nb_streams as u8);
+        raw_head.push(layout.nb_coupled_streams as u8);
+        raw_head.extend_from_slice(&layout.mapping);
+        OpusHeadInfo {
+            channels: fallback_ch,
+            pre_skip,
+            input_sample_rate,
+            output_gain_q78: 0,
+            mapping_family: 1,
+            raw_head,
+        }
+    };
+
+    if head.channels == 0 || head.channels > ctx.limits.max_channels {
+        return Err(ToolkitError::MalformedAudio {
+            format: source_format,
+            reason: format!(
+                "Opus channel count ({}) exceeds safety limit ({}).",
+                head.channels, ctx.limits.max_channels
+            ),
+        });
+    }
+
+    let remaining_pre_skip = config
+        .codec_delay_samples
+        .filter(|&d| d > 0)
+        .unwrap_or(head.pre_skip as u64);
+    let output_gain = if head.output_gain_q78 == 0 {
+        1.0
+    } else {
+        10.0_f32.powf((head.output_gain_q78 as f32) / (256.0 * 20.0))
+    };
+    let decoder = RawOpusPacketDecoder::from_head(&head, source_format)?;
+    let target_total_frames = config
+        .enforce_frame_limit
+        .then_some(config.total_frames_hint)
+        .flatten()
+        .filter(|&n| n > 0);
+
+    Ok(Box::new(ContainerOpusDecodeStream {
+        source_format,
+        format_reader,
+        track_id,
+        decoder,
+        mapping_family: head.mapping_family,
+        output_gain,
+        remaining_pre_skip,
+        emitted_frames: 0,
+        target_total_frames,
+        info: AudioStreamInfo {
+            source_format,
+            sample_rate_hz: OPUS_SAMPLE_RATE_HZ,
+            channels: head.channels,
+            total_frames: config.total_frames_hint,
             bits_per_sample: None,
         },
         tags,
