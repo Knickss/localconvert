@@ -3839,6 +3839,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-vp8"
+version = "0.2.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa628bfc8a9b4de3825f4ad1cae0efbc6064cedf6f807ef1c8a092c653fa73"
+
+[[package]]
 name = "palette"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4871,6 +4877,12 @@ name = "rusty_vorbis"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af3ee5c30215b1927391f20706fa0840de3e04985cb47672e6b543794d963e95"
+
+[[package]]
+name = "rusty_vp9"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52f64f82e090a420b06896bfaa6f7539c3477668d05eb13c7d2e86f1e49cff6d"
 
 [[package]]
 name = "rustybuzz"
@@ -6346,9 +6358,12 @@ version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "cfb",
+ "color_quant",
  "encoding_rs",
  "flate2",
+ "gif",
  "heifer",
+ "heifer-av1-dec",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "hound",
@@ -6361,8 +6376,10 @@ dependencies = [
  "mitex",
  "notosans",
  "ogg",
+ "oxideav-vp8",
  "pulldown-cmark",
  "quick-xml 0.42.0",
+ "rav1e",
  "resvg",
  "rubato",
  "rusty-opus",
@@ -6371,6 +6388,7 @@ dependencies = [
  "rusty_h264",
  "rusty_mp3",
  "rusty_vorbis",
+ "rusty_vp9",
  "serde",
  "snap",
  "symphonia",
@@ -6379,6 +6397,7 @@ dependencies = [
  "typst-assets",
  "typst-layout",
  "typst-pdf",
+ "vp8-decoder",
  "zip",
 ]
 
@@ -7142,6 +7161,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vp8-decoder"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7011d3a4631e53d8384affbae3a64d40434740d546ec618e31080eb433ebe3e0"
 
 [[package]]
 name = "vswhom"

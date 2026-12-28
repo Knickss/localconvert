@@ -106,11 +106,14 @@ impl VideoFrameDecodeSession for H264DecodeSession {
         }
 
         let annexb = if let Some(ref avcc) = self.avcc {
-            if is_annexb_stream(&packet.data) {
+            if let Some(converted) = avcc_sample_to_annexb(&packet.data, avcc, false) {
+                converted
+            } else if is_annexb_stream(&packet.data) {
                 packet.data.clone()
             } else {
-                avcc_sample_to_annexb(&packet.data, avcc, false)
-                    .ok_or_else(|| h264_malformed("Invalid length-prefixed H.264 sample.".to_string()))?
+                return Err(h264_malformed(
+                    "Invalid length-prefixed H.264 sample.".to_string(),
+                ));
             }
         } else {
             packet.data.clone()

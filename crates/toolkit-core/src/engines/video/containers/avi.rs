@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use crate::engines::audio::{stream_copy_with_cancel, StagingFileGuard, STREAM_COPY_CHUNK_BYTES};
 use crate::engines::video::containers::isobmff::parse_aac_asc_rate_channels;
 use crate::engines::video::nal_bitstream::{
-    h264_avcc_sample_is_keyframe, is_annexb_stream, is_hevc_irap_type, split_annexb_nalus,
-    AvccConfig, HvccConfig, H264_NAL_IDR,
+    h264_avcc_sample_is_keyframe, is_annexb_stream, is_hevc_irap_type, iter_length_prefixed_nalus,
+    split_annexb_nalus, AvccConfig, HvccConfig, H264_NAL_IDR,
 };
 use crate::engines::video::{
     next_video_stage_seq, AudioTrackConfig, DemuxedPacket, TrackKind, VideoContainerInfo,
@@ -744,12 +744,15 @@ fn infer_video_keyframe(
     match codec {
         VideoCodecId::Mjpeg | VideoCodecId::RawVideo => true,
         VideoCodecId::H264 => {
+            if let Some(avcc) = AvccConfig::parse(codec_config) {
+                if iter_length_prefixed_nalus(data, avcc.nal_length_size).is_some() {
+                    return h264_avcc_sample_is_keyframe(data, avcc.nal_length_size);
+                }
+            }
             if is_annexb_stream(data) {
                 split_annexb_nalus(data)
                     .iter()
                     .any(|n| (n[0] & 0x1F) == H264_NAL_IDR)
-            } else if let Some(avcc) = AvccConfig::parse(codec_config) {
-                h264_avcc_sample_is_keyframe(data, avcc.nal_length_size)
             } else {
                 frame_idx == 0
             }

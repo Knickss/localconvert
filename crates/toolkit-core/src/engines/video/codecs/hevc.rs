@@ -134,15 +134,15 @@ impl VideoFrameDecodeSession for HevcDecodeSession {
         }
 
         let annexb = if let Some(ref hvcc) = self.hvcc {
-            if is_annexb_stream(&packet.data) {
+            if let Some(converted) = hvcc_sample_to_annexb(&packet.data, hvcc, true) {
+                converted
+            } else if is_annexb_stream(&packet.data) {
                 packet.data.clone()
             } else {
-                hvcc_sample_to_annexb(&packet.data, hvcc, true).ok_or_else(|| {
-                    ToolkitError::MalformedVideo {
-                        format: VideoFormat::Mov,
-                        reason: "Invalid length-prefixed HEVC sample.".to_string(),
-                    }
-                })?
+                return Err(ToolkitError::MalformedVideo {
+                    format: VideoFormat::Mov,
+                    reason: "Invalid length-prefixed HEVC sample.".to_string(),
+                });
             }
         } else {
             packet.data.clone()

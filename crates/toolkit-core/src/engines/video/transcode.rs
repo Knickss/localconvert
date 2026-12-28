@@ -7,12 +7,12 @@ use crate::engines::video::remux::{
     is_audio_codec_compatible_with_target, StreamingPacketAudioTranscoder,
 };
 use crate::engines::video::transform::{
-    compute_target_dimensions, normalize_rotation, resize_yuv420, rotate_yuv420,
-    validate_trim_against_duration, validate_video_input, FramePacer,
+    compute_gif_target_dimensions, compute_target_dimensions, normalize_rotation, resize_yuv420,
+    rotate_yuv420, validate_trim_against_duration, validate_video_input, FramePacer,
 };
 use crate::engines::video::{
     DemuxedPacket, TrackKind, VideoConversionContext, VideoConverterRegistry, VideoDemuxStream,
-    VideoFrameEncodeSession, VideoMuxStream, VideoMuxer, Yuv420Frame,
+    VideoFrameEncodeSession, VideoMuxStream, VideoMuxer, Yuv420Frame, DEFAULT_GIF_FPS,
 };
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{VideoCodecId, VideoFormat};
@@ -25,6 +25,7 @@ pub fn target_video_codec_for_format(target: VideoFormat) -> Option<VideoCodecId
         VideoFormat::Mp4 | VideoFormat::Mov | VideoFormat::Mkv => Some(VideoCodecId::H264),
         VideoFormat::Avi => Some(VideoCodecId::Mjpeg),
         VideoFormat::Webm => Some(VideoCodecId::Vp9),
+        VideoFormat::Gif => Some(VideoCodecId::Gif),
         _ => None,
     }
 }
@@ -53,6 +54,7 @@ enum MuxOutputState<'w> {
 
 struct VideoTranscodePipeline<'a, 'w> {
     source: VideoFormat,
+    target: VideoFormat,
     rotation: u16,
     require_even: bool,
     target_fps: f64,
@@ -131,13 +133,22 @@ impl<'a, 'w> VideoTranscodePipeline<'a, 'w> {
         let (dst_w, dst_h) = match self.target_dims {
             Some(dims) => dims,
             None => {
-                let dims = compute_target_dimensions(
-                    rotated.width,
-                    rotated.height,
-                    ctx.options.resolution,
-                    self.require_even,
-                    ctx.limits,
-                )
+                let dims = if self.target == VideoFormat::Gif {
+                    compute_gif_target_dimensions(
+                        rotated.width,
+                        rotated.height,
+                        ctx.options.resolution,
+                        ctx.limits,
+                    )
+                } else {
+                    compute_target_dimensions(
+                        rotated.width,
+                        rotated.height,
+                        ctx.options.resolution,
+                        self.require_even,
+                        ctx.limits,
+                    )
+                }
                 .map_err(|e| normalize_video_err(e, self.source))?;
                 self.target_dims = Some(dims);
                 dims
@@ -271,16 +282,25 @@ pub fn transcode_stream(
         .filter(|f| f.is_finite() && *f > 0.0)
         .unwrap_or(30.0)
         .clamp(1.0, 240.0);
-    let target_fps = norm_options
-        .fps
-        .map(|f| f as f64)
-        .unwrap_or(source_fps)
-        .clamp(1.0, 120.0);
-    let cfr = norm_options.fps.is_some() || target == VideoFormat::Avi;
+    let is_gif_target = target == VideoFormat::Gif;
+    let target_fps = if is_gif_target {
+        norm_options
+            .fps
+            .map(|f| f as f64)
+            .unwrap_or(DEFAULT_GIF_FPS as f64)
+            .clamp(1.0, 50.0)
+    } else {
+        norm_options
+            .fps
+            .map(|f| f as f64)
+            .unwrap_or(source_fps)
+            .clamp(1.0, 120.0)
+    };
+    let cfr = norm_options.fps.is_some() || target == VideoFormat::Avi || is_gif_target;
     let require_even = matches!(
         target_codec,
         VideoCodecId::H264 | VideoCodecId::Vp9 | VideoCodecId::Av1
-    );
+    ) || (source == VideoFormat::Gif && !is_gif_target);
     let rotation = normalize_rotation(video_track.rotation_degrees);
 
     // Seek to nearest preceding keyframe when trimming starts after t = 0.
@@ -341,8 +361,24 @@ pub fn transcode_stream(
         _ => None,
     };
 
+    if is_gif_target {
+        if let Some(total_us) = expected_dur_us {
+            let est_frames = ((total_us as f64 / 1_000_000.0) * target_fps).ceil() as usize;
+            if est_frames > norm_ctx.limits.max_gif_frames.saturating_add(1) {
+                let max_secs = ((norm_ctx.limits.max_gif_frames as f64) / target_fps)
+                    .floor()
+                    .max(1.0) as u64;
+                return Err(ToolkitError::VideoDurationTooLong {
+                    duration_secs: total_us.div_ceil(1_000_000),
+                    max_duration_secs: max_secs,
+                });
+            }
+        }
+    }
+
     let mut pipeline = VideoTranscodePipeline {
         source,
+        target,
         rotation,
         require_even,
         target_fps,
@@ -388,7 +424,11 @@ pub fn transcode_stream(
                                 last_percent = pct.min(90);
                                 on_progress(
                                     last_percent,
-                                    &format!("Transcoding frame {frames_encoded}…"),
+                                    &if is_gif_target {
+                                        format!("Quantizing GIF frames ({frames_encoded})…")
+                                    } else {
+                                        format!("Transcoding frame {frames_encoded}…")
+                                    },
                                 );
                             }
                         }

@@ -284,6 +284,33 @@ pub fn compute_target_dimensions(
     Ok((w, h))
 }
 
+/// Computes target dimensions for animated GIF output. When `resolution` is `Original`, caps
+/// output proportionally to `limits.max_default_gif_width` without upscaling.
+pub fn compute_gif_target_dimensions(
+    upright_w: u32,
+    upright_h: u32,
+    resolution: VideoResolutionPreset,
+    limits: &VideoSafetyLimits,
+) -> ToolkitResult<(u32, u32)> {
+    if resolution != VideoResolutionPreset::Original {
+        return compute_target_dimensions(upright_w, upright_h, resolution, false, limits);
+    }
+    if upright_w == 0 || upright_h == 0 {
+        return Err(malformed_transform("GIF frame dimensions must be non-zero."));
+    }
+    let cap = limits.max_default_gif_width.min(limits.max_dimension).max(1);
+    let (w, h) = if upright_w > cap || upright_h > cap {
+        let scale = (cap as f64 / upright_w as f64).min(cap as f64 / upright_h as f64);
+        let sw = ((upright_w as f64) * scale).round().clamp(1.0, cap as f64) as u32;
+        let sh = ((upright_h as f64) * scale).round().clamp(1.0, cap as f64) as u32;
+        (sw, sh)
+    } else {
+        (upright_w, upright_h)
+    };
+    limits.validate_dimensions(w, h)?;
+    Ok((w, h))
+}
+
 fn resample_axis_1d_into(
     src: &[u8],
     src_len: usize,

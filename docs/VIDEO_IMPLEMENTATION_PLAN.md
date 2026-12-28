@@ -30,7 +30,7 @@
 | **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 8** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.4.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
@@ -326,17 +326,17 @@ Build the constant-memory single-frame video processing pipeline (`YUV 4:2:0` �
 Add pure-Rust **`VP9`** (two-way decode + encode for `WEBM` and `MKV`), **`VP8`** (decode), and **`AV1`** (decode), plus the full two-way animated **`GIF`** engine (`Video → GIF` adaptive palette/dithered exporter and `GIF → Video` disposal-aware canvas compositor), completing all **9 formats and 48 conversion pairs** in `VideoConverterRegistry::with_builtin_engines()`.
 
 ### Implementation Tasks
-- [ ] **Add & Audit Pure-Rust Open Web Codec Crates (`crates/toolkit-core/Cargo.toml`):**
+- [x] **Add & Audit Pure-Rust Open Web Codec Crates (`crates/toolkit-core/Cargo.toml`):**
   - Add `rusty_vp9 = "0.4"` (`Apache-2.0`, zero dependencies, zero build scripts) for `VP9` decoding and encoding.
-  - Add `vp8-decoder` (`(MIT OR Apache-2.0) AND BSD-3-Clause`, zero dependencies) or `oxideav-vp8` (`MIT`) for `VP8` decoding.
-  - Add `rusty_av1d` (`BSD-2-Clause`) or use locked `heifer-av1-dec` (`MIT OR Apache-2.0`) for `AV1` OBU video stream decoding (**never** `AGPL-3.0` `rav1d-safe`!).
+  - Add `vp8-decoder` (`(MIT OR Apache-2.0) AND BSD-3-Clause`, zero dependencies) or `oxideav-vp8` (`MIT`) for `VP8` decoding. *(Selected `vp8-decoder = "0.1"` (`0.1.3`) for decoding and `oxideav-vp8 = { version = "0.2", default-features = false }` (`0.2.13`) in `[dev-dependencies]` for test fixtures.)*
+  - Add `rusty_av1d` (`BSD-2-Clause`) or use locked `heifer-av1-dec` (`MIT OR Apache-2.0`) for `AV1` OBU video stream decoding (**never** `AGPL-3.0` `rav1d-safe`!). *(Selected already-locked `heifer-av1-dec = "1.10"` (`1.10.0`) with `rav1e = { version = "0.8", default-features = false }` (`0.8.1`) in `[dev-dependencies]` for test fixtures.)*
   - Reuse already-locked `gif = "0.14"` and `color_quant = "1.1"` (`MIT` / `Apache-2.0`) for two-way animated `GIF`.
   - **Mandatory Immediate Check:** Verify `cargo metadata` permissive licenses and `cargo check --package toolkit-core --target aarch64-linux-android` before proceeding.
-- [ ] **Implement `VP9`, `VP8`, and `AV1` Codec Wrappers (`codecs/vp9.rs`, `codecs/vp8.rs`, `codecs/av1.rs`):**
+- [x] **Implement `VP9`, `VP8`, and `AV1` Codec Wrappers (`codecs/vp9.rs`, `codecs/vp8.rs`, `codecs/av1.rs`):**
   - **`VP9` (`codecs/vp9.rs`):** Decode Profile 0–3 (`8/10/12-bit`, including WebM/MKV invisible alt-ref superframes!) into `Yuv420Frame`; encode `YUV 4:2:0` `VP9` frames for `WEBM` (and optional `MKV`) mapping `VideoQualityPreset` (`High`, `Balanced`/`Auto`, `Compact`) with balanced single-thread speed preset and `2-second` keyframe interval, coupled with `48 kHz` `Opus` audio (`rusty-opus` + `rubato`).
   - **`VP8` (`codecs/vp8.rs`):** Decode RFC 6386 `V_VP8` keyframes and interframes from legacy `.webm`, `.mkv`, and `.avi` files into `Yuv420Frame`.
   - **`AV1` (`codecs/av1.rs`):** Decode `av01` (`MP4`/`MOV`/`FLV`) and `V_AV1` (`WEBM`/`MKV`) OBU temporal units into `Yuv420Frame` with single-thread worker bounds and frame-level `CancellationToken` checks.
-- [ ] **Implement Two-Way Animated `GIF` Video Engine (`crates/toolkit-core/src/engines/video/gif_video.rs`):**
+- [x] **Implement Two-Way Animated `GIF` Video Engine (`crates/toolkit-core/src/engines/video/gif_video.rs`):**
   - **`* → GIF` (`Video → Animated GIF`):**
     - Default target frame rate to `15 fps` when `options.fps` is `None` (honoring explicit user `10`/`15`/`20`/`24`/`30` fps when set), and cap default `Original` width to `VideoSafetyLimits::max_gif_dimension` (or explicit `VideoResolutionPreset` if chosen), enforcing `max_gif_frames` cleanly so accidental multi-hour video-to-GIF submissions return an actionable limit error instead of multi-gigabyte RAM/disk bloat.
     - Quantize each `RgbaFrame` via `color_quant::NeuQuant` (tuned sampling factor: higher precision on `High`, faster on `Compact`) with serpentine Floyd-Steinberg / ordered error-diffusion dithering to eliminate gradient banding.
@@ -345,7 +345,7 @@ Add pure-Rust **`VP9`** (two-way decode + encode for `WEBM` and `MKV`), **`VP8`*
   - **`GIF → *` (`Animated GIF → MP4 / WEBM / MKV / MOV / AVI`):**
     - Stream frames through `gif::DecodeOptions` maintaining a single RGBA canvas buffer applying `DisposalMethod` (`Any`/`Keep`, `Background` clear, `Previous` snapshot restore) accurately per frame.
     - Convert centisecond frame delays to microsecond `pts_us` timestamps (treating `0` or `1 cs` delays as the standard `100 ms` / `10 fps` browser convention so zero-delay GIFs play at natural speed!), composite any remaining canvas transparency onto clean solid dark/white matte, align `(width, height)` to even integers `>= 2` for `YUV 4:2:0`, and encode into silent `MP4`, `WEBM`, `MKV`, `MOV`, or `AVI`.
-- [ ] **Wire All 9 Formats (`48` Conversion Pairs) into `VideoConverterRegistry::with_builtin_engines()`.**
+- [x] **Wire All 9 Formats (`48` Conversion Pairs) into `VideoConverterRegistry::with_builtin_engines()`.**
 
 ### Verification & Exit Criteria
 - Integration test suite `crates/toolkit-core/tests/video_webm_gif_conversions.rs` verifying:

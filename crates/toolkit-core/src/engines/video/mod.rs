@@ -15,6 +15,7 @@ use crate::io::TempJobDir;
 pub mod codecs;
 pub mod containers;
 pub mod frame;
+pub mod gif_video;
 pub mod nal_bitstream;
 pub mod remux;
 pub mod transcode;
@@ -498,7 +499,21 @@ impl VideoConverterRegistry {
         registry.register_modern_container_engines();
         registry.register_legacy_container_engines();
         registry.register_core_video_codecs();
+        registry.register_open_web_and_gif_engines();
         registry
+    }
+
+    pub fn register_open_web_and_gif_engines(&mut self) {
+        self.register_demuxer(Arc::new(gif_video::GifDemuxer));
+        let _ = self.register_muxer(Arc::new(gif_video::GifMuxer));
+
+        self.register_frame_decoder(Arc::new(codecs::vp9::Vp9FrameDecoder));
+        self.register_frame_decoder(Arc::new(codecs::vp8::Vp8FrameDecoder));
+        self.register_frame_decoder(Arc::new(codecs::av1::Av1FrameDecoder));
+        self.register_frame_decoder(Arc::new(gif_video::GifFrameDecoder));
+
+        self.register_frame_encoder(Arc::new(codecs::vp9::Vp9FrameEncoder));
+        self.register_frame_encoder(Arc::new(gif_video::GifFrameEncoder));
     }
 
     pub fn register_modern_container_engines(&mut self) {
