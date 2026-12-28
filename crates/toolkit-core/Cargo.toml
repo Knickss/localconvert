@@ -3,7 +3,7 @@ name = "toolkit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform offline document and image conversion core for LocalConvert"
+description = "Cross-platform offline document, image, and audio conversion core for LocalConvert"
 
 [dependencies]
 base64 = "0.23"
@@ -12,6 +12,7 @@ encoding_rs = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 html5ever = "0.40"
 heifer = { version = "1", default-features = false, features = ["heic", "avif"] }
+hound = "3.5"
 ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
 imagesize = { version = "0.14", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "heif"] }
@@ -19,11 +20,19 @@ kamadak-exif = "0.6"
 lopdf = { version = "0.48", default-features = false }
 mitex = "0.2.4"
 notosans = "0.1"
+ogg = { version = "0.9", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
 resvg = "0.47"
+rubato = "0.16"
+rusty-opus = "1.2"
+rusty_aac = "2.3"
+rusty_flac = "0.6"
+rusty_mp3 = "1.8"
+rusty_vorbis = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 snap = "1.1"
+symphonia = { version = "0.5", default-features = false, features = ["pcm", "adpcm", "wav", "aiff", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac", "alac", "mkv"] }
 thiserror = "2.0"
 typst = "=0.15.1"
 typst-assets = { version = "=0.15.1", features = ["fonts"] }

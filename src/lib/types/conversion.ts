@@ -86,6 +86,11 @@ export type JobErrorCode =
   | "image_dimensions_too_large"
   | "malformed_image"
   | "unsupported_image_feature"
+  | "no_audio_track"
+  | "malformed_audio"
+  | "unsupported_audio_codec"
+  | "audio_duration_too_long"
+  | "audio_output_too_large"
   | "io_error"
   | "internal_error";
 
