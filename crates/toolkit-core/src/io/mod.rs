@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engines::{CancellationToken, ReadSeek};
+use crate::engines::{AudioMediaSource, CancellationToken, ReadSeek};
 use crate::error::{ToolkitError, ToolkitResult};
 
 const STAGING_DIR_NAME: &str = "localconvert-staging";
@@ -51,6 +51,15 @@ impl InputSource {
     }
 
     pub fn open_seekable(&self) -> ToolkitResult<Box<dyn ReadSeek>> {
+        match self {
+            InputSource::LocalPath { path, .. } => Ok(Box::new(File::open(path)?)),
+            InputSource::ContentUri { uri, .. } => {
+                Err(ToolkitError::UnresolvedPlatformUri(uri.clone()))
+            }
+        }
+    }
+
+    pub fn open_audio_source(&self) -> ToolkitResult<Box<dyn AudioMediaSource>> {
         match self {
             InputSource::LocalPath { path, .. } => Ok(Box::new(File::open(path)?)),
             InputSource::ContentUri { uri, .. } => {

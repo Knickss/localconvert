@@ -1,3 +1,4 @@
+use std::f64::consts::PI;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -7,21 +8,26 @@ use std::time::{Duration, Instant};
 
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream};
+use rusty_aac::{audio_specific_config_bytes, AacEncoder as RustyAacEncoder, AacEncoderConfig};
 use toolkit_core::engines::{
-    ConversionContext, ConversionOptions, ConverterRegistry, DecodedImage, DocumentReader,
-    DocumentWriter, ImageConversionContext, ImageConversionOptions, ImageConverterRegistry,
-    ImageReader, ImageResizeSpec, ImageSafetyLimits, ImageWriter, ReadSeek,
+    AudioConversionContext, AudioConversionOptions, AudioConverterRegistry, AudioDecodeStream,
+    AudioDecoder, AudioEncodeSpec, AudioEncodeStream, AudioEncoder, AudioMediaSource,
+    AudioSafetyLimits, AudioStreamInfo, AudioTags, ConversionContext, ConversionOptions,
+    ConverterRegistry, DecodedImage, DocumentReader, DocumentWriter, ImageConversionContext,
+    ImageConversionOptions, ImageConverterRegistry, ImageReader, ImageResizeSpec,
+    ImageSafetyLimits, ImageWriter, PcmChunk, ReadSeek,
 };
 use toolkit_core::error::{ToolkitError, ToolkitResult};
 use toolkit_core::formats::{
-    detect_format_from_bytes, detect_image_format_from_bytes, probe_image_header_from_bytes,
-    DocFormat, FormatRole, ImageFormat,
+    detect_audio_format_from_bytes, detect_format_from_bytes, detect_image_format_from_bytes,
+    probe_image_header_from_bytes, AudioFormat, DocFormat, FormatRole, ImageFormat,
 };
 use toolkit_core::io::{InputSource, TempJobDir};
 use toolkit_core::ir::{Block, DocumentIR, DocumentMeta, Inline};
 use toolkit_core::jobs::{
-    classify_error, inspect_local_image_paths, inspect_local_paths, ImageJobRequest, JobErrorCode,
-    JobProgressEvent, JobRequest, JobScheduler, PlatformResourceProfile,
+    classify_error, inspect_local_audio_paths, inspect_local_image_paths, inspect_local_paths,
+    AudioJobRequest, ImageJobRequest, JobErrorCode, JobProgressEvent, JobRequest, JobScheduler,
+    PlatformResourceProfile,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -1433,6 +1439,1214 @@ fn scheduler_classifies_image_errors_and_enforces_profile_safety_limits() {
     });
     assert_eq!(dim_code, JobErrorCode::ImageDimensionsTooLarge);
     assert!(dim_msg.contains("100 MP"));
+
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Iteration 3 Phase 5: Unified 3-Domain (Document + Image + Audio) Tests
+// ---------------------------------------------------------------------------
+
+fn build_wav_sine_bytes(sample_rate: u32, channels: u16, frames: usize, freq_hz: f64) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(frames * channels as usize);
+    for i in 0..frames {
+        let t = i as f64 / sample_rate as f64;
+        let sample = ((2.0 * PI * freq_hz * t).sin() * 0.5 * 32_767.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16;
+        for _ in 0..channels {
+            pcm.push(sample);
+        }
+    }
+    let data_len = (pcm.len() * 2) as u32;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * block_align as u32;
+
+    let mut body = Vec::with_capacity(36 + pcm.len() * 2);
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(b"fmt ");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&16u16.to_le_bytes());
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_len.to_le_bytes());
+    for s in pcm {
+        body.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_ftyp(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(major);
+    p.extend_from_slice(&0u32.to_be_bytes());
+    for c in compat {
+        p.extend_from_slice(*c);
+    }
+    mp4_box(b"ftyp", &p)
+}
+
+fn mp4_mvhd(timescale: u32, duration: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(100);
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&timescale.to_be_bytes());
+    p.extend_from_slice(&duration.to_be_bytes());
+    p.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    p.extend_from_slice(&0x0100u16.to_be_bytes());
+    p.extend_from_slice(&[0u8; 10]);
+    p.extend_from_slice(&[
+        0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+    ]);
+    p.extend_from_slice(&[0u8; 24]);
+    p.extend_from_slice(&3u32.to_be_bytes());
+    mp4_box(b"mvhd", &p)
+}
+
+fn mp4_tkhd(track_id: u32, duration: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(84);
+    p.extend_from_slice(&[0, 0, 0, 0x03]);
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&track_id.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&duration.to_be_bytes());
+    p.extend_from_slice(&[0u8; 8]);
+    p.extend_from_slice(&0u16.to_be_bytes());
+    p.extend_from_slice(&0u16.to_be_bytes());
+    p.extend_from_slice(&0x0100u16.to_be_bytes());
+    p.extend_from_slice(&0u16.to_be_bytes());
+    p.extend_from_slice(&[
+        0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+    ]);
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    mp4_box(b"tkhd", &p)
+}
+
+fn mp4_esds(asc: &[u8]) -> Vec<u8> {
+    let dcd_len = 13 + 2 + asc.len();
+    let esd_len = 3 + 2 + dcd_len + 3;
+    let mut p = Vec::new();
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&[0x03, esd_len as u8, 0, 1, 0]);
+    p.extend_from_slice(&[0x04, dcd_len as u8, 0x40, 0x15, 0, 0x18, 0]);
+    p.extend_from_slice(&128_000u32.to_be_bytes());
+    p.extend_from_slice(&128_000u32.to_be_bytes());
+    p.extend_from_slice(&[0x05, asc.len() as u8]);
+    p.extend_from_slice(asc);
+    p.extend_from_slice(&[0x06, 0x01, 0x02]);
+    mp4_box(b"esds", &p)
+}
+
+struct Mp4TrackFixture {
+    id: u32,
+    handler: [u8; 4],
+    timescale: u32,
+    sample_delta: u32,
+    sample_count: u32,
+    sample_sizes: Vec<u32>,
+    sample_entry: Vec<u8>,
+    edts_elst: Option<(u32, i32)>,
+    chunk_offset_in_mdat: u32,
+}
+
+fn build_mp4_trak_fixture(
+    spec: &Mp4TrackFixture,
+    mdat_data_offset: u32,
+    mvhd_duration: u32,
+) -> Vec<u8> {
+    let mdhd_duration = spec.sample_count.saturating_mul(spec.sample_delta);
+    let tkhd = mp4_tkhd(spec.id, mvhd_duration);
+
+    let edts = spec.edts_elst.map(|(seg_dur, media_time)| {
+        let mut elst_p = Vec::new();
+        elst_p.extend_from_slice(&0u32.to_be_bytes());
+        elst_p.extend_from_slice(&1u32.to_be_bytes());
+        elst_p.extend_from_slice(&seg_dur.to_be_bytes());
+        elst_p.extend_from_slice(&media_time.to_be_bytes());
+        elst_p.extend_from_slice(&1i16.to_be_bytes());
+        elst_p.extend_from_slice(&0i16.to_be_bytes());
+        mp4_box(b"edts", &mp4_box(b"elst", &elst_p))
+    });
+
+    let mut mdhd_p = Vec::new();
+    mdhd_p.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_p.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_p.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_p.extend_from_slice(&spec.timescale.to_be_bytes());
+    mdhd_p.extend_from_slice(&mdhd_duration.to_be_bytes());
+    mdhd_p.extend_from_slice(&0x55C4u16.to_be_bytes());
+    mdhd_p.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mp4_box(b"mdhd", &mdhd_p);
+
+    let mut hdlr_p = vec![0u8; 24];
+    hdlr_p[8..12].copy_from_slice(&spec.handler);
+    hdlr_p.push(0);
+    let hdlr = mp4_box(b"hdlr", &hdlr_p);
+
+    let mut stsd_p = Vec::new();
+    stsd_p.extend_from_slice(&0u32.to_be_bytes());
+    stsd_p.extend_from_slice(&1u32.to_be_bytes());
+    stsd_p.extend_from_slice(&spec.sample_entry);
+    let stsd = mp4_box(b"stsd", &stsd_p);
+
+    let mut stts_p = Vec::new();
+    stts_p.extend_from_slice(&0u32.to_be_bytes());
+    stts_p.extend_from_slice(&1u32.to_be_bytes());
+    stts_p.extend_from_slice(&spec.sample_count.to_be_bytes());
+    stts_p.extend_from_slice(&spec.sample_delta.to_be_bytes());
+    let stts = mp4_box(b"stts", &stts_p);
+
+    let mut stsc_p = Vec::new();
+    stsc_p.extend_from_slice(&0u32.to_be_bytes());
+    stsc_p.extend_from_slice(&1u32.to_be_bytes());
+    stsc_p.extend_from_slice(&1u32.to_be_bytes());
+    stsc_p.extend_from_slice(&spec.sample_count.to_be_bytes());
+    stsc_p.extend_from_slice(&1u32.to_be_bytes());
+    let stsc = mp4_box(b"stsc", &stsc_p);
+
+    let mut stsz_p = Vec::new();
+    stsz_p.extend_from_slice(&0u32.to_be_bytes());
+    stsz_p.extend_from_slice(&0u32.to_be_bytes());
+    stsz_p.extend_from_slice(&(spec.sample_sizes.len() as u32).to_be_bytes());
+    for &sz in &spec.sample_sizes {
+        stsz_p.extend_from_slice(&sz.to_be_bytes());
+    }
+    let stsz = mp4_box(b"stsz", &stsz_p);
+
+    let mut stco_p = Vec::new();
+    stco_p.extend_from_slice(&0u32.to_be_bytes());
+    stco_p.extend_from_slice(&1u32.to_be_bytes());
+    stco_p.extend_from_slice(&(mdat_data_offset + spec.chunk_offset_in_mdat).to_be_bytes());
+    let stco = mp4_box(b"stco", &stco_p);
+
+    let mut stbl_p = Vec::new();
+    stbl_p.extend_from_slice(&stsd);
+    stbl_p.extend_from_slice(&stts);
+    stbl_p.extend_from_slice(&stsc);
+    stbl_p.extend_from_slice(&stsz);
+    stbl_p.extend_from_slice(&stco);
+    let stbl = mp4_box(b"stbl", &stbl_p);
+
+    let hdr_box = if &spec.handler == b"soun" {
+        mp4_box(b"smhd", &[0u8; 8])
+    } else {
+        mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    };
+    let url = mp4_box(b"url ", &[0, 0, 0, 1]);
+    let mut dref_p = vec![0u8; 4];
+    dref_p.extend_from_slice(&1u32.to_be_bytes());
+    dref_p.extend_from_slice(&url);
+    let dinf = mp4_box(b"dinf", &mp4_box(b"dref", &dref_p));
+
+    let mut minf_p = Vec::new();
+    minf_p.extend_from_slice(&hdr_box);
+    minf_p.extend_from_slice(&dinf);
+    minf_p.extend_from_slice(&stbl);
+    let minf = mp4_box(b"minf", &minf_p);
+
+    let mut mdia_p = Vec::new();
+    mdia_p.extend_from_slice(&mdhd);
+    mdia_p.extend_from_slice(&hdlr);
+    mdia_p.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_p);
+
+    let mut trak_p = Vec::new();
+    trak_p.extend_from_slice(&tkhd);
+    if let Some(edts_box) = edts {
+        trak_p.extend_from_slice(&edts_box);
+    }
+    trak_p.extend_from_slice(&mdia);
+    mp4_box(b"trak", &trak_p)
+}
+
+fn assemble_mp4_fixture(
+    mvhd_duration_ms: u32,
+    tracks: &mut [Mp4TrackFixture],
+    mdat_chunks: &[Vec<u8>],
+) -> Vec<u8> {
+    let ftyp = mp4_ftyp(b"isom", &[b"isom", b"mp42"]);
+    let mut mdat_payload = Vec::new();
+    for (i, chunk) in mdat_chunks.iter().enumerate() {
+        tracks[i].chunk_offset_in_mdat = mdat_payload.len() as u32;
+        mdat_payload.extend_from_slice(chunk);
+    }
+    let build_moov = |mdat_data_offset: u32| {
+        let mut p = mp4_mvhd(1_000, mvhd_duration_ms);
+        for t in tracks.iter() {
+            p.extend_from_slice(&build_mp4_trak_fixture(t, mdat_data_offset, mvhd_duration_ms));
+        }
+        mp4_box(b"moov", &p)
+    };
+    let placeholder = build_moov(0);
+    let mdat_data_offset = (ftyp.len() + placeholder.len() + 8) as u32;
+    let moov = build_moov(mdat_data_offset);
+    let mdat = mp4_box(b"mdat", &mdat_payload);
+
+    let mut out = Vec::with_capacity(ftyp.len() + moov.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+fn build_mp4_video_with_aac_bytes(sample_rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(frames * channels as usize);
+    for i in 0..frames {
+        let t = i as f64 / sample_rate as f64;
+        let sample = ((2.0 * PI * 440.0 * t).sin() * 0.5) as f32;
+        for _ in 0..channels {
+            pcm.push(sample);
+        }
+    }
+    let mut enc = RustyAacEncoder::new(AacEncoderConfig {
+        bitrate_bps: 128_000,
+        ..Default::default()
+    });
+    enc.set_streaming(true);
+    enc.push_pcm(&pcm, channels, sample_rate).expect("aac push");
+    enc.finish();
+    let mut packets = Vec::new();
+    loop {
+        match enc.next_packet() {
+            Ok(pkt) => packets.push(pkt.data),
+            Err(rusty_aac::Error::Again) | Err(rusty_aac::Error::Eof) => break,
+            Err(err) => panic!("aac encode error: {err}"),
+        }
+    }
+    let asc = audio_specific_config_bytes(sample_rate, channels);
+    let priming = enc.priming_samples();
+    let duration_ms = ((frames as u64) * 1_000 / sample_rate as u64).max(1) as u32;
+
+    let mut video_entry_p = vec![0u8; 78];
+    video_entry_p[7] = 1;
+    video_entry_p[24..26].copy_from_slice(&16u16.to_be_bytes());
+    video_entry_p[26..28].copy_from_slice(&16u16.to_be_bytes());
+    let video_entry = mp4_box(b"avc1", &video_entry_p);
+
+    let mut audio_entry_p = Vec::new();
+    audio_entry_p.extend_from_slice(&[0u8; 6]);
+    audio_entry_p.extend_from_slice(&1u16.to_be_bytes());
+    audio_entry_p.extend_from_slice(&[0u8; 8]);
+    audio_entry_p.extend_from_slice(&channels.to_be_bytes());
+    audio_entry_p.extend_from_slice(&16u16.to_be_bytes());
+    audio_entry_p.extend_from_slice(&0u32.to_be_bytes());
+    audio_entry_p.extend_from_slice(&(sample_rate.min(65_535) << 16).to_be_bytes());
+    audio_entry_p.extend_from_slice(&mp4_esds(&asc));
+    let audio_entry = mp4_box(b"mp4a", &audio_entry_p);
+
+    let mut audio_mdat = Vec::new();
+    let mut audio_sizes = Vec::with_capacity(packets.len());
+    for pkt in &packets {
+        audio_sizes.push(pkt.len() as u32);
+        audio_mdat.extend_from_slice(pkt);
+    }
+
+    let video_chunk = vec![0u8; 32];
+    let mut tracks = vec![
+        Mp4TrackFixture {
+            id: 1,
+            handler: *b"vide",
+            timescale: 30,
+            sample_delta: 1,
+            sample_count: 1,
+            sample_sizes: vec![video_chunk.len() as u32],
+            sample_entry: video_entry,
+            edts_elst: None,
+            chunk_offset_in_mdat: 0,
+        },
+        Mp4TrackFixture {
+            id: 2,
+            handler: *b"soun",
+            timescale: sample_rate,
+            sample_delta: 1024,
+            sample_count: packets.len() as u32,
+            sample_sizes: audio_sizes,
+            sample_entry: audio_entry,
+            edts_elst: Some((duration_ms, priming as i32)),
+            chunk_offset_in_mdat: 0,
+        },
+    ];
+    assemble_mp4_fixture(duration_ms, &mut tracks, &[video_chunk, audio_mdat])
+}
+
+fn build_silent_video_mp4_bytes() -> Vec<u8> {
+    let mut video_entry_p = vec![0u8; 78];
+    video_entry_p[7] = 1;
+    video_entry_p[24..26].copy_from_slice(&16u16.to_be_bytes());
+    video_entry_p[26..28].copy_from_slice(&16u16.to_be_bytes());
+    let video_entry = mp4_box(b"avc1", &video_entry_p);
+    let video_chunk = vec![0u8; 32];
+    let mut tracks = vec![Mp4TrackFixture {
+        id: 1,
+        handler: *b"vide",
+        timescale: 30,
+        sample_delta: 1,
+        sample_count: 1,
+        sample_sizes: vec![video_chunk.len() as u32],
+        sample_entry: video_entry,
+        edts_elst: None,
+        chunk_offset_in_mdat: 0,
+    }];
+    assemble_mp4_fixture(1_000, &mut tracks, &[video_chunk])
+}
+
+fn build_audio_request(
+    job_id: &str,
+    source_path: &Path,
+    source_format: Option<AudioFormat>,
+    target_format: AudioFormat,
+    output_dir: Option<&Path>,
+    options: AudioConversionOptions,
+) -> AudioJobRequest {
+    AudioJobRequest {
+        job_id: job_id.to_string(),
+        input: InputSource::from_path(source_path),
+        source_format,
+        target_format,
+        output_dir: output_dir.map(Path::to_path_buf),
+        options,
+    }
+}
+
+struct GatedImageReader {
+    started: Arc<(Mutex<usize>, Condvar)>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ImageReader for GatedImageReader {
+    fn format(&self) -> ImageFormat {
+        ImageFormat::Png
+    }
+
+    fn read(
+        &self,
+        _input: &mut dyn ReadSeek,
+        ctx: &ImageConversionContext<'_>,
+    ) -> ToolkitResult<DecodedImage> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock img started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        {
+            let (lock, condvar) = &*self.gate;
+            let mut open = lock.lock().expect("lock img gate");
+            while !*open {
+                ctx.cancel.check()?;
+                let (next, _) = condvar
+                    .wait_timeout(open, Duration::from_millis(25))
+                    .expect("wait img gate");
+                open = next;
+            }
+        }
+        Ok(DecodedImage::new(
+            image::DynamicImage::new_rgba8(2, 2),
+            ImageFormat::Png,
+        ))
+    }
+}
+
+struct SlowCancellableAudioDecoder {
+    started: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl AudioDecoder for SlowCancellableAudioDecoder {
+    fn format(&self) -> AudioFormat {
+        AudioFormat::Wav
+    }
+
+    fn open(
+        &self,
+        _input: Box<dyn AudioMediaSource>,
+        ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock audio started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        fs::write(ctx.staging_dir.file_path("partial-aud.work"), b"working")?;
+        for _ in 0..400 {
+            ctx.cancel.check()?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(Box::new(StubAudioDecodeStream {
+            info: AudioStreamInfo {
+                source_format: AudioFormat::Wav,
+                sample_rate_hz: 44_100,
+                channels: 2,
+                total_frames: Some(44_100),
+                bits_per_sample: Some(16),
+            },
+            tags: AudioTags::default(),
+            emitted: false,
+        }))
+    }
+}
+
+struct StubAudioDecodeStream {
+    info: AudioStreamInfo,
+    tags: AudioTags,
+    emitted: bool,
+}
+
+impl AudioDecodeStream for StubAudioDecodeStream {
+    fn stream_info(&self) -> &AudioStreamInfo {
+        &self.info
+    }
+
+    fn tags(&self) -> &AudioTags {
+        &self.tags
+    }
+
+    fn next_chunk(
+        &mut self,
+        _ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<Option<PcmChunk>> {
+        if self.emitted {
+            return Ok(None);
+        }
+        self.emitted = true;
+        Ok(PcmChunk::new_interleaved(vec![0.0; 256], 2))
+    }
+}
+
+struct SimpleFlacStubEncoder;
+
+impl AudioEncoder for SimpleFlacStubEncoder {
+    fn format(&self) -> AudioFormat {
+        AudioFormat::Flac
+    }
+
+    fn negotiate_spec(
+        &self,
+        source_info: &AudioStreamInfo,
+        options: &AudioConversionOptions,
+    ) -> AudioEncodeSpec {
+        AudioEncodeSpec {
+            sample_rate_hz: source_info.sample_rate_hz,
+            source_sample_rate_hz: source_info.sample_rate_hz,
+            channels: source_info.channels,
+            bit_depth: options.bit_depth,
+            bitrate_kbps: options.bitrate_kbps,
+            dither: false,
+        }
+    }
+
+    fn open<'w>(
+        &self,
+        _spec: AudioEncodeSpec,
+        _tags: &AudioTags,
+        output: &'w mut dyn Write,
+        _ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<Box<dyn AudioEncodeStream + 'w>> {
+        Ok(Box::new(SimpleFlacStubStream { output }))
+    }
+}
+
+struct SimpleFlacStubStream<'w> {
+    output: &'w mut dyn Write,
+}
+
+impl AudioEncodeStream for SimpleFlacStubStream<'_> {
+    fn write_chunk(
+        &mut self,
+        _chunk: &PcmChunk,
+        _ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<()> {
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, _ctx: &AudioConversionContext<'_>) -> ToolkitResult<()> {
+        self.output.write_all(b"stub-flac")?;
+        Ok(())
+    }
+}
+
+#[test]
+fn resource_profile_exposes_platform_audio_safety_limits() {
+    let desktop = PlatformResourceProfile::desktop();
+    assert_eq!(desktop.audio_safety_limits(), AudioSafetyLimits::desktop());
+
+    let mobile = PlatformResourceProfile::mobile();
+    assert_eq!(mobile.audio_safety_limits(), AudioSafetyLimits::mobile());
+
+    let custom_limits = AudioSafetyLimits {
+        max_sample_rate_hz: 48_000,
+        max_channels: 2,
+        max_duration_secs: 60,
+        max_chunk_frames: 2_048,
+    };
+    let custom =
+        PlatformResourceProfile::custom(2, 32 * 1024).with_audio_safety_limits(custom_limits);
+    assert_eq!(custom.audio_safety_limits(), custom_limits);
+}
+
+#[test]
+fn inspect_local_audio_paths_probes_metadata_and_flags_silent_video() {
+    let work = TestDir::new("inspect-audio");
+
+    let renamed_wav = work.path().join("disguised.bin");
+    fs::write(&renamed_wav, build_wav_sine_bytes(48_000, 2, 48_000, 440.0)).expect("write wav");
+
+    let mp4_with_audio = work.path().join("clip.mp4");
+    fs::write(&mp4_with_audio, build_mp4_video_with_aac_bytes(44_100, 2, 22_050))
+        .expect("write mp4");
+
+    let silent_mp4 = work.path().join("silent.mp4");
+    fs::write(&silent_mp4, build_silent_video_mp4_bytes()).expect("write silent mp4");
+
+    let text_file = work.path().join("notes.txt");
+    fs::write(&text_file, b"plain text, not audio").expect("write txt");
+
+    let folder = work.path().join("folder");
+    fs::create_dir_all(&folder).expect("create dir");
+
+    let missing = work.path().join("missing.wav");
+
+    let results = inspect_local_audio_paths(&[
+        renamed_wav.to_string_lossy().into_owned(),
+        mp4_with_audio.to_string_lossy().into_owned(),
+        silent_mp4.to_string_lossy().into_owned(),
+        text_file.to_string_lossy().into_owned(),
+        folder.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(results.len(), 6);
+
+    assert!(results[0].supported);
+    assert_eq!(results[0].detected_format, Some(AudioFormat::Wav));
+    assert_eq!(results[0].source_role, Some(FormatRole::TwoWay));
+    assert_eq!(results[0].default_target, Some(AudioFormat::Flac));
+    assert_eq!(results[0].duration_ms, Some(1_000));
+    assert_eq!(results[0].sample_rate_hz, Some(48_000));
+    assert_eq!(results[0].channels, Some(2));
+    assert_eq!(results[0].bitrate_kbps, Some(1_536));
+    assert!(!results[0].is_directory);
+    assert_eq!(results[0].error, None);
+
+    assert!(results[1].supported);
+    assert_eq!(results[1].detected_format, Some(AudioFormat::Mp4));
+    assert_eq!(results[1].source_role, Some(FormatRole::InputOnly));
+    assert_eq!(results[1].default_target, Some(AudioFormat::Mp3));
+    assert_eq!(results[1].sample_rate_hz, Some(44_100));
+    assert_eq!(results[1].channels, Some(2));
+    assert!(results[1].duration_ms.is_some());
+    assert_eq!(results[1].error, None);
+
+    assert!(!results[2].supported);
+    assert_eq!(results[2].detected_format, Some(AudioFormat::Mp4));
+    assert_eq!(results[2].source_role, Some(FormatRole::InputOnly));
+    assert_eq!(results[2].duration_ms, None);
+    assert_eq!(results[2].sample_rate_hz, None);
+    assert_eq!(results[2].channels, None);
+    assert!(
+        results[2]
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("no audio track")),
+        "expected no-audio-track message, got {:?}",
+        results[2].error
+    );
+
+    assert!(!results[3].supported);
+    assert!(!results[3].is_directory);
+    assert_eq!(results[3].detected_format, None);
+    assert!(results[3].error.is_some());
+
+    assert!(!results[4].supported);
+    assert!(results[4].is_directory);
+    assert_eq!(results[4].size_bytes, None);
+    assert!(results[4].error.is_some());
+
+    assert!(!results[5].supported);
+    assert!(!results[5].is_directory);
+    assert_eq!(results[5].size_bytes, None);
+    assert!(results[5].error.is_some());
+}
+
+#[test]
+fn scheduler_runs_mixed_document_image_and_audio_batches_with_collision_safety() {
+    let work = TestDir::new("mixed-3-domain");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let md_path = work.path().join("notes.md");
+    let md_bytes = b"# Three-Domain Queue\n\nDocuments, images, and audio share workers.\n";
+    fs::write(&md_path, md_bytes).expect("write md");
+
+    let png_path = work.path().join("banner.png");
+    let png_bytes = build_png_bytes(48, 32);
+    fs::write(&png_path, &png_bytes).expect("write png");
+
+    let rec_mp4_path = work.path().join("recording.mp4");
+    let rec_mp4_bytes = build_mp4_video_with_aac_bytes(44_100, 2, 22_050);
+    fs::write(&rec_mp4_path, &rec_mp4_bytes).expect("write recording.mp4");
+
+    let rec_wav_path = work.path().join("recording.wav");
+    let rec_wav_bytes = build_wav_sine_bytes(44_100, 2, 22_050, 440.0);
+    fs::write(&rec_wav_path, &rec_wav_bytes).expect("write recording.wav");
+
+    let auto_wav_path = work.path().join("clip.bin");
+    let auto_wav_bytes = build_wav_sine_bytes(48_000, 1, 24_000, 880.0);
+    fs::write(&auto_wav_path, &auto_wav_bytes).expect("write clip.bin");
+
+    let scheduler = JobScheduler::with_all_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        Arc::new(AudioConverterRegistry::with_builtin_engines()),
+        PlatformResourceProfile::custom(4, 64 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, doc_cb) = make_event_collector();
+    let img_cb = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+    let aud_cb = {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    let doc_ids = scheduler.submit_batch(
+        vec![build_request(
+            "doc-md-txt",
+            &md_path,
+            Some(DocFormat::Md),
+            DocFormat::Txt,
+            Some(&output_dir),
+        )],
+        doc_cb,
+    );
+    let img_ids = scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-png-webp",
+            &png_path,
+            Some(ImageFormat::Png),
+            ImageFormat::Webp,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        img_cb,
+    );
+    let aud_ids = scheduler.submit_audio_batch(
+        vec![
+            build_audio_request(
+                "aud-rec-mp4",
+                &rec_mp4_path,
+                Some(AudioFormat::Mp4),
+                AudioFormat::Mp3,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "aud-rec-wav",
+                &rec_wav_path,
+                Some(AudioFormat::Wav),
+                AudioFormat::Mp3,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "aud-auto-flac",
+                &auto_wav_path,
+                None,
+                AudioFormat::Flac,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+        ],
+        aud_cb,
+    );
+
+    assert_eq!(doc_ids.len(), 1);
+    assert_eq!(img_ids.len(), 1);
+    assert_eq!(aud_ids.len(), 3);
+
+    let captured = wait_for_terminal_events(&events, 5, Duration::from_secs(30));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for job_id in doc_ids.iter().chain(img_ids.iter()).chain(aud_ids.iter()) {
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Queued { job_id: id } if id == job_id)),
+            "missing Queued for {job_id}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Running { job_id: id, .. } if id == job_id)),
+            "missing Running for {job_id}"
+        );
+        let (output_path, output_size) = captured
+            .iter()
+            .find_map(|e| match e {
+                JobProgressEvent::Completed {
+                    job_id: id,
+                    output_path,
+                    output_size,
+                } if id == job_id => Some((output_path, *output_size)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing Completed for {job_id}: {captured:?}"));
+        assert!(output_path.exists());
+        assert_eq!(fs::metadata(output_path).expect("meta").len(), output_size);
+        assert!(output_size > 0);
+    }
+
+    let mut recording_outputs: Vec<PathBuf> = captured
+        .iter()
+        .filter_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "aud-rec-mp4" || job_id == "aud-rec-wav" => Some(output_path.clone()),
+            _ => None,
+        })
+        .collect();
+    recording_outputs.sort();
+    assert_eq!(
+        recording_outputs,
+        vec![
+            output_dir.join("recording (1).mp3"),
+            output_dir.join("recording.mp3"),
+        ]
+    );
+    for path in &recording_outputs {
+        let bytes = fs::read(path).expect("read mp3 output");
+        assert_eq!(
+            detect_audio_format_from_bytes(&bytes, path.file_name().and_then(|s| s.to_str())),
+            Some(AudioFormat::Mp3)
+        );
+    }
+
+    let flac_output = captured
+        .iter()
+        .find_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "aud-auto-flac" => Some(output_path.clone()),
+            _ => None,
+        })
+        .expect("aud-auto-flac output");
+    let flac_bytes = fs::read(&flac_output).expect("read flac output");
+    assert_eq!(
+        detect_audio_format_from_bytes(&flac_bytes, flac_output.file_name().and_then(|s| s.to_str())),
+        Some(AudioFormat::Flac)
+    );
+
+    // Confirm input files remain completely untouched.
+    assert_eq!(fs::read(&md_path).expect("read md"), md_bytes);
+    assert_eq!(fs::read(&png_path).expect("read png"), png_bytes);
+    assert_eq!(fs::read(&rec_mp4_path).expect("read recording.mp4"), rec_mp4_bytes);
+    assert_eq!(fs::read(&rec_wav_path).expect("read recording.wav"), rec_wav_bytes);
+    assert_eq!(fs::read(&auto_wav_path).expect("read clip.bin"), auto_wav_bytes);
+
+    let leftover_tmps = fs::read_dir(&output_dir)
+        .expect("read out dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_cancel_jobs_cancels_audio_without_disrupting_document_or_image_jobs() {
+    let work = TestDir::new("scoped-cancel-3-domain");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let doc_input_1 = work.path().join("d1.txt");
+    let doc_input_2 = work.path().join("d2.txt");
+    fs::write(&doc_input_1, b"doc one").expect("write d1");
+    fs::write(&doc_input_2, b"doc two").expect("write d2");
+
+    let img_input_1 = work.path().join("i1.png");
+    let img_input_2 = work.path().join("i2.png");
+    fs::write(&img_input_1, b"img one").expect("write i1");
+    fs::write(&img_input_2, b"img two").expect("write i2");
+
+    let aud_input_1 = work.path().join("a1.wav");
+    let aud_input_2 = work.path().join("a2.wav");
+    fs::write(&aud_input_1, b"aud one").expect("write a1");
+    fs::write(&aud_input_2, b"aud two").expect("write a2");
+
+    let doc_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let img_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let aud_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let doc_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let img_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut doc_registry = ConverterRegistry::new();
+    doc_registry.register_reader(Arc::new(GatedDocumentReader {
+        started: Arc::clone(&doc_started),
+        gate: Arc::clone(&doc_gate),
+    }));
+    doc_registry
+        .register_writer(Arc::new(SimpleMdWriter))
+        .expect("register md writer");
+
+    let mut img_registry = ImageConverterRegistry::new();
+    img_registry.register_reader(Arc::new(GatedImageReader {
+        started: Arc::clone(&img_started),
+        gate: Arc::clone(&img_gate),
+    }));
+    img_registry
+        .register_writer(Arc::new(SimpleWebpStubWriter))
+        .expect("register webp stub writer");
+
+    let mut aud_registry = AudioConverterRegistry::new();
+    aud_registry.register_decoder(Arc::new(SlowCancellableAudioDecoder {
+        started: Arc::clone(&aud_started),
+    }));
+    aud_registry
+        .register_encoder(Arc::new(SimpleFlacStubEncoder))
+        .expect("register flac stub encoder");
+
+    let scheduler = JobScheduler::with_all_registries(
+        Arc::new(doc_registry),
+        Arc::new(img_registry),
+        Arc::new(aud_registry),
+        PlatformResourceProfile::custom(3, 16 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, doc_cb) = make_event_collector();
+    let make_cb = || {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    scheduler.submit_batch(
+        vec![build_request(
+            "doc-1",
+            &doc_input_1,
+            Some(DocFormat::Txt),
+            DocFormat::Md,
+            Some(&output_dir),
+        )],
+        doc_cb,
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-1",
+            &img_input_1,
+            Some(ImageFormat::Png),
+            ImageFormat::Webp,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+    scheduler.submit_audio_batch(
+        vec![build_audio_request(
+            "aud-1",
+            &aud_input_1,
+            Some(AudioFormat::Wav),
+            AudioFormat::Flac,
+            Some(&output_dir),
+            AudioConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+
+    // Wait until all 3 worker threads have picked up doc-1, img-1, and aud-1.
+    for (label, started) in [
+        ("doc", &doc_started),
+        ("img", &img_started),
+        ("aud", &aud_started),
+    ] {
+        let (lock, condvar) = &**started;
+        let mut count = lock.lock().expect("lock started");
+        while *count < 1 {
+            let (next, _) = condvar
+                .wait_timeout(count, Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("wait {label} start"));
+            count = next;
+        }
+    }
+
+    scheduler.submit_batch(
+        vec![build_request(
+            "doc-2",
+            &doc_input_2,
+            Some(DocFormat::Txt),
+            DocFormat::Md,
+            Some(&output_dir),
+        )],
+        make_cb(),
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-2",
+            &img_input_2,
+            Some(ImageFormat::Png),
+            ImageFormat::Webp,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+    scheduler.submit_audio_batch(
+        vec![build_audio_request(
+            "aud-2",
+            &aud_input_2,
+            Some(AudioFormat::Wav),
+            AudioFormat::Flac,
+            Some(&output_dir),
+            AudioConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+
+    let canceled = scheduler.cancel_jobs(&[
+        "aud-1".to_string(),
+        "aud-2".to_string(),
+        "aud-2".to_string(),
+        "missing".to_string(),
+    ]);
+    assert_eq!(canceled, 2);
+
+    // Release document and image gates so all non-audio jobs complete uninterrupted.
+    for gate in [&doc_gate, &img_gate] {
+        let (lock, condvar) = &**gate;
+        *lock.lock().expect("lock gate") = true;
+        condvar.notify_all();
+    }
+
+    let captured = wait_for_terminal_events(&events, 6, Duration::from_secs(10));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for aud_id in ["aud-1", "aud-2"] {
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Canceled { job_id } if job_id == aud_id)),
+            "expected {aud_id} canceled: {captured:?}"
+        );
+    }
+    for ok_id in ["doc-1", "doc-2", "img-1", "img-2"] {
+        let output_path = captured
+            .iter()
+            .find_map(|e| match e {
+                JobProgressEvent::Completed {
+                    job_id,
+                    output_path,
+                    ..
+                } if job_id == ok_id => Some(output_path),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected {ok_id} completed: {captured:?}"));
+        assert!(output_path.exists());
+    }
+
+    assert!(!output_dir.join("a1.flac").exists());
+    assert!(!output_dir.join("a2.flac").exists());
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_classifies_audio_errors_and_enforces_profile_safety_limits() {
+    let work = TestDir::new("audio-errors");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let short_wav = work.path().join("short.wav");
+    fs::write(&short_wav, build_wav_sine_bytes(16_000, 1, 8_000, 440.0)).expect("write short wav");
+
+    let long_wav = work.path().join("long.wav");
+    fs::write(&long_wav, build_wav_sine_bytes(16_000, 1, 48_000, 440.0)).expect("write long wav");
+
+    let silent_mp4 = work.path().join("silent.mp4");
+    fs::write(&silent_mp4, build_silent_video_mp4_bytes()).expect("write silent mp4");
+
+    let corrupt_wav = work.path().join("corrupt.wav");
+    fs::write(&corrupt_wav, b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+        .expect("write corrupt wav");
+
+    let unknown_txt = work.path().join("unknown.txt");
+    fs::write(&unknown_txt, b"definitely not audio").expect("write unknown txt");
+
+    let tight_limits = AudioSafetyLimits {
+        max_sample_rate_hz: 48_000,
+        max_channels: 2,
+        max_duration_secs: 1,
+        max_chunk_frames: 4_096,
+    };
+    let profile = PlatformResourceProfile::custom(2, 64 * 1024)
+        .with_audio_safety_limits(tight_limits);
+    let scheduler = JobScheduler::with_all_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        Arc::new(AudioConverterRegistry::with_builtin_engines()),
+        profile,
+        staging_root.clone(),
+    );
+
+    let (events, callback) = make_event_collector();
+    scheduler.submit_audio_batch(
+        vec![
+            build_audio_request(
+                "ok-short",
+                &short_wav,
+                Some(AudioFormat::Wav),
+                AudioFormat::Flac,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "err-duration",
+                &long_wav,
+                Some(AudioFormat::Wav),
+                AudioFormat::Flac,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "err-silent",
+                &silent_mp4,
+                Some(AudioFormat::Mp4),
+                AudioFormat::Mp3,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "err-malformed",
+                &corrupt_wav,
+                Some(AudioFormat::Wav),
+                AudioFormat::Flac,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "err-unknown",
+                &unknown_txt,
+                None,
+                AudioFormat::Mp3,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+            build_audio_request(
+                "err-mp4-target",
+                &short_wav,
+                Some(AudioFormat::Wav),
+                AudioFormat::Mp4,
+                Some(&output_dir),
+                AudioConversionOptions::default(),
+            ),
+        ],
+        callback,
+    );
+
+    let captured = wait_for_terminal_events(&events, 6, Duration::from_secs(15));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Completed { job_id, output_size, .. }
+            if job_id == "ok-short" && *output_size > 0
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-duration" && *error_code == JobErrorCode::AudioDurationTooLong
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, message }
+            if job_id == "err-silent"
+                && *error_code == JobErrorCode::NoAudioTrack
+                && message.to_ascii_lowercase().contains("no audio track")
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-malformed" && *error_code == JobErrorCode::MalformedAudio
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-unknown" && *error_code == JobErrorCode::UnsupportedFormat
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-mp4-target" && *error_code == JobErrorCode::UnsupportedConversion
+    )));
+
+    let (codec_code, codec_msg) = classify_error(&ToolkitError::UnsupportedAudioCodec {
+        format: AudioFormat::Mp4,
+        codec: "AC-3".to_string(),
+    });
+    assert_eq!(codec_code, JobErrorCode::UnsupportedAudioCodec);
+    assert!(codec_msg.contains("AC-3"));
+    assert!(codec_msg.contains("MP4"));
+
+    let (size_code, size_msg) = classify_error(&ToolkitError::AudioOutputTooLarge {
+        format: AudioFormat::Wav,
+        max_bytes: 4 * 1024 * 1024 * 1024,
+    });
+    assert_eq!(size_code, JobErrorCode::AudioOutputTooLarge);
+    assert!(size_msg.contains("4 GiB"));
+    assert!(size_msg.contains("WAV"));
+
+    let (dur_code, dur_msg) = classify_error(&ToolkitError::AudioDurationTooLong {
+        duration_secs: 50_000,
+        max_duration_secs: 43_200,
+    });
+    assert_eq!(dur_code, JobErrorCode::AudioDurationTooLong);
+    assert!(dur_msg.contains("12 hours"));
 
     assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
 }

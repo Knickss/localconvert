@@ -2014,8 +2014,26 @@ fn probe_container_header_owned_file(
     start_pos: u64,
     stream_end: u64,
     detected: DetectedAudio,
-    filename_hint: Option<&str>,
+    _filename_hint: Option<&str>,
 ) -> AudioHeaderMetadata {
+    let fallback = fill_container_fallbacks(
+        &mut file,
+        detected,
+        AudioHeaderMetadata {
+            format: detected.format,
+            duration_ms: None,
+            sample_rate_hz: None,
+            channels: None,
+            bitrate_kbps: None,
+            has_audio_track: !detected.format.is_video_container(),
+        },
+    );
+    let ogg_tail_granule = if detected.format == AudioFormat::Ogg {
+        find_last_ogg_granulepos(&mut file, detected.payload_pos, detected.stream_end, None)
+    } else {
+        None
+    };
+
     let seek_target = if detected.format == AudioFormat::Aac && detected.payload_pos > start_pos {
         detected.payload_pos
     } else {
@@ -2024,39 +2042,35 @@ fn probe_container_header_owned_file(
     let _ = file.seek(SeekFrom::Start(seek_target));
     let audio_bytes = stream_end.saturating_sub(detected.payload_pos);
 
-    let symphonia_meta = probe_with_symphonia(
-        Box::new(file),
-        detected.format,
-        audio_bytes,
-        filename_hint,
-    );
+    let symphonia_meta = probe_with_symphonia(Box::new(file), detected.format, audio_bytes, None);
 
-    if let Some(meta) = symphonia_meta {
-        if meta.has_audio_track && meta.sample_rate_hz.is_some() && meta.channels.is_some() {
+    if let Some(mut meta) = symphonia_meta {
+        if detected.format == AudioFormat::Ogg && meta.duration_ms.is_none() {
+            if let (Some(sr), Some(last_granule)) = (meta.sample_rate_hz, ogg_tail_granule) {
+                if sr > 0 {
+                    let dur = scale_to_ms(last_granule, sr as u64);
+                    meta.duration_ms = Some(dur);
+                    meta.bitrate_kbps = compute_bitrate_kbps(audio_bytes, dur);
+                }
+            }
+        }
+        if meta.has_audio_track {
+            if fallback.has_audio_track {
+                meta.sample_rate_hz = meta.sample_rate_hz.or(fallback.sample_rate_hz);
+                meta.channels = meta.channels.or(fallback.channels);
+                meta.duration_ms = meta.duration_ms.or(fallback.duration_ms);
+                meta.bitrate_kbps = meta.bitrate_kbps.or(fallback.bitrate_kbps);
+            }
             return meta;
         }
-        if detected.format.is_video_container() && !meta.has_audio_track {
-            return meta;
-        }
-        // Keep Symphonia metadata unless we need a fallback for missing fields.
-        if detected.format != AudioFormat::Aac {
-            return meta;
-        }
+        return if fallback.has_audio_track {
+            fallback
+        } else {
+            meta
+        };
     }
 
-    // Reopen cannot happen from consumed file; fallback for AAC/ISOBMFF/OGG is handled cleanly below.
-    if let Some(meta) = symphonia_meta {
-        meta
-    } else {
-        AudioHeaderMetadata {
-            format: detected.format,
-            duration_ms: None,
-            sample_rate_hz: None,
-            channels: None,
-            bitrate_kbps: None,
-            has_audio_track: !detected.format.is_video_container(),
-        }
-    }
+    fallback
 }
 
 fn probe_container_header_generic<R: Read + Seek>(
@@ -2915,5 +2929,66 @@ mod tests {
         assert_eq!(m4a_meta.sample_rate_hz, Some(48_000));
         assert_eq!(m4a_meta.channels, Some(2));
         assert_eq!(m4a_meta.duration_ms, Some(3_000));
+    }
+
+    #[test]
+    fn probe_audio_header_from_file_matches_fallbacks_and_ignores_wrong_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "localconvert-audio-probe-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create probe temp dir");
+
+        let silent_path = dir.join("silent.mp4");
+        let mut silent_mp4 = build_isobmff_ftyp(b"isom", &[b"mp42"]);
+        silent_mp4.extend_from_slice(&build_isobmff_box(
+            b"moov",
+            &[build_mvhd_v0(1000, 5000), build_video_trak()].concat(),
+        ));
+        std::fs::write(&silent_path, &silent_mp4).expect("write silent mp4");
+
+        let m4a_path = dir.join("voice.bin");
+        let mut m4a = build_isobmff_ftyp(b"isom", &[b"mp42"]);
+        m4a.extend_from_slice(&build_isobmff_box(
+            b"moov",
+            &[build_mvhd_v0(1000, 3000), build_audio_trak(48_000, 144_000, 2, 48_000)].concat(),
+        ));
+        std::fs::write(&m4a_path, &m4a).expect("write m4a");
+
+        let wav_path = dir.join("tone.wav");
+        std::fs::write(&wav_path, build_wav(48_000, 2, 16, 48_000)).expect("write wav");
+
+        let silent_meta = probe_audio_header_from_file(
+            File::open(&silent_path).expect("open silent"),
+            Some("silent.mp4"),
+        )
+        .expect("probe silent file");
+        assert_eq!(silent_meta.format, AudioFormat::Mp4);
+        assert!(!silent_meta.has_audio_track);
+
+        let m4a_meta = probe_audio_header_from_file(
+            File::open(&m4a_path).expect("open m4a"),
+            Some("voice.bin"),
+        )
+        .expect("probe m4a file");
+        assert_eq!(m4a_meta.format, AudioFormat::M4a);
+        assert!(m4a_meta.has_audio_track);
+        assert_eq!(m4a_meta.sample_rate_hz, Some(48_000));
+        assert_eq!(m4a_meta.channels, Some(2));
+        assert_eq!(m4a_meta.duration_ms, Some(3_000));
+
+        let wav_meta = probe_audio_header_from_file(
+            File::open(&wav_path).expect("open wav"),
+            Some("tone.wav"),
+        )
+        .expect("probe wav file");
+        assert_eq!(wav_meta.format, AudioFormat::Wav);
+        assert!(wav_meta.has_audio_track);
+        assert_eq!(wav_meta.sample_rate_hz, Some(48_000));
+        assert_eq!(wav_meta.channels, Some(2));
+        assert_eq!(wav_meta.duration_ms, Some(1_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

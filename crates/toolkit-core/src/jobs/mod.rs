@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufWriter, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,13 +9,15 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::engines::{
+    AudioConversionContext, AudioConversionOptions, AudioConverterRegistry, AudioSafetyLimits,
     CancellationToken, ConversionContext, ConversionOptions, ConverterRegistry,
     ImageConversionContext, ImageConversionOptions, ImageConverterRegistry, ImageSafetyLimits,
 };
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{
-    detect_format, detect_format_from_path, detect_image_format, probe_image_header, DocFormat,
-    FormatRole, ImageFormat,
+    detect_audio_format, detect_format, detect_format_from_path, detect_image_format,
+    probe_audio_header_from_file, probe_image_header, AudioFormat, DocFormat, FormatRole,
+    ImageFormat,
 };
 use crate::io::{
     commit_staged_file_atomically, default_staging_root, normalize_path_reservation_key,
@@ -32,6 +34,8 @@ pub struct PlatformResourceProfile {
     io_buffer_bytes: usize,
     #[serde(default)]
     image_safety_limits: ImageSafetyLimits,
+    #[serde(default)]
+    audio_safety_limits: AudioSafetyLimits,
 }
 
 impl PlatformResourceProfile {
@@ -43,6 +47,7 @@ impl PlatformResourceProfile {
             max_concurrent_jobs,
             io_buffer_bytes: 256 * 1024,
             image_safety_limits: ImageSafetyLimits::desktop(),
+            audio_safety_limits: AudioSafetyLimits::desktop(),
         }
     }
 
@@ -54,6 +59,7 @@ impl PlatformResourceProfile {
             max_concurrent_jobs,
             io_buffer_bytes: 64 * 1024,
             image_safety_limits: ImageSafetyLimits::mobile(),
+            audio_safety_limits: AudioSafetyLimits::mobile(),
         }
     }
 
@@ -73,11 +79,17 @@ impl PlatformResourceProfile {
             max_concurrent_jobs: max_concurrent_jobs.max(1),
             io_buffer_bytes: io_buffer_bytes.max(8 * 1024),
             image_safety_limits: ImageSafetyLimits::for_current_platform(),
+            audio_safety_limits: AudioSafetyLimits::for_current_platform(),
         }
     }
 
     pub fn with_image_safety_limits(mut self, limits: ImageSafetyLimits) -> Self {
         self.image_safety_limits = limits;
+        self
+    }
+
+    pub fn with_audio_safety_limits(mut self, limits: AudioSafetyLimits) -> Self {
+        self.audio_safety_limits = limits;
         self
     }
 
@@ -91,6 +103,10 @@ impl PlatformResourceProfile {
 
     pub fn image_safety_limits(&self) -> ImageSafetyLimits {
         self.image_safety_limits
+    }
+
+    pub fn audio_safety_limits(&self) -> AudioSafetyLimits {
+        self.audio_safety_limits
     }
 }
 
@@ -121,6 +137,25 @@ pub struct ImageFileInspection {
     pub default_target: Option<ImageFormat>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub supported: bool,
+    pub is_directory: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFileInspection {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub detected_format: Option<AudioFormat>,
+    pub source_role: Option<FormatRole>,
+    pub default_target: Option<AudioFormat>,
+    pub duration_ms: Option<u64>,
+    pub sample_rate_hz: Option<u32>,
+    pub channels: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
     pub supported: bool,
     pub is_directory: bool,
     pub error: Option<String>,
@@ -322,6 +357,140 @@ pub fn inspect_local_image_paths<S: AsRef<str>>(paths: &[S]) -> Vec<ImageFileIns
         .collect()
 }
 
+pub fn inspect_local_audio_path(path: &Path) -> AudioFileInspection {
+    let (path_string, name, parent_dir) = extract_path_parts(path);
+
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return AudioFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes: None,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                duration_ms: None,
+                sample_rate_hz: None,
+                channels: None,
+                bitrate_kbps: None,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    if metadata.is_dir() {
+        return AudioFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes: None,
+            detected_format: None,
+            source_role: None,
+            default_target: None,
+            duration_ms: None,
+            sample_rate_hz: None,
+            channels: None,
+            bitrate_kbps: None,
+            supported: false,
+            is_directory: true,
+            error: Some("Folders cannot be converted directly.".to_string()),
+        };
+    }
+
+    let size_bytes = Some(metadata.len());
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return AudioFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                duration_ms: None,
+                sample_rate_hz: None,
+                channels: None,
+                bitrate_kbps: None,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    let filename_hint = path.file_name().and_then(|s| s.to_str());
+    match probe_audio_header_from_file(file, filename_hint) {
+        Some(meta) if !meta.has_audio_track => {
+            let error = if meta.format.is_video_container() {
+                "This video file contains no audio track to extract.".to_string()
+            } else {
+                "This audio file contains no playable audio track.".to_string()
+            };
+            AudioFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: Some(meta.format),
+                source_role: Some(meta.format.role()),
+                default_target: Some(meta.format.default_target()),
+                duration_ms: None,
+                sample_rate_hz: None,
+                channels: None,
+                bitrate_kbps: None,
+                supported: false,
+                is_directory: false,
+                error: Some(error),
+            }
+        }
+        Some(meta) => AudioFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes,
+            detected_format: Some(meta.format),
+            source_role: Some(meta.format.role()),
+            default_target: Some(meta.format.default_target()),
+            duration_ms: meta.duration_ms,
+            sample_rate_hz: meta.sample_rate_hz,
+            channels: meta.channels,
+            bitrate_kbps: meta.bitrate_kbps,
+            supported: true,
+            is_directory: false,
+            error: None,
+        },
+        None => AudioFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes,
+            detected_format: None,
+            source_role: None,
+            default_target: None,
+            duration_ms: None,
+            sample_rate_hz: None,
+            channels: None,
+            bitrate_kbps: None,
+            supported: false,
+            is_directory: false,
+            error: Some("Unsupported or unrecognized audio format.".to_string()),
+        },
+    }
+}
+
+pub fn inspect_local_audio_paths<S: AsRef<str>>(paths: &[S]) -> Vec<AudioFileInspection> {
+    paths
+        .iter()
+        .map(|entry| inspect_local_audio_path(Path::new(entry.as_ref())))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobErrorCode {
@@ -333,6 +502,11 @@ pub enum JobErrorCode {
     ImageDimensionsTooLarge,
     MalformedImage,
     UnsupportedImageFeature,
+    NoAudioTrack,
+    MalformedAudio,
+    UnsupportedAudioCodec,
+    AudioDurationTooLong,
+    AudioOutputTooLarge,
     IoError,
     InternalError,
 }
@@ -386,6 +560,18 @@ pub struct ImageJobRequest {
     pub output_dir: Option<PathBuf>,
     #[serde(default)]
     pub options: ImageConversionOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioJobRequest {
+    pub job_id: String,
+    pub input: InputSource,
+    pub source_format: Option<AudioFormat>,
+    pub target_format: AudioFormat,
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub options: AudioConversionOptions,
 }
 
 pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
@@ -452,6 +638,61 @@ pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
                 ),
             )
         }
+        ToolkitError::UnsupportedAudioFormat => (
+            JobErrorCode::UnsupportedFormat,
+            "This audio format is not supported or could not be recognized.".to_string(),
+        ),
+        ToolkitError::UnsupportedAudioConversion {
+            source_format,
+            target_format,
+        } => (
+            JobErrorCode::UnsupportedConversion,
+            format!("Converting from {source_format} to {target_format} is not supported."),
+        ),
+        ToolkitError::NoAudioTrack { format } => {
+            let message = if format.is_video_container() {
+                format!("This {format} video contains no audio track to extract.")
+            } else {
+                format!("This {format} file contains no playable audio track.")
+            };
+            (JobErrorCode::NoAudioTrack, message)
+        }
+        ToolkitError::MalformedAudio { format, reason } => (
+            JobErrorCode::MalformedAudio,
+            format!("Could not read {format} audio: {reason}"),
+        ),
+        ToolkitError::UnsupportedAudioCodec { format, codec } => (
+            JobErrorCode::UnsupportedAudioCodec,
+            format!("Unsupported audio codec ({codec}) inside this {format} file."),
+        ),
+        ToolkitError::AudioDurationTooLong {
+            duration_secs,
+            max_duration_secs,
+        } => {
+            let limit = if *max_duration_secs >= 3600 && max_duration_secs.is_multiple_of(3600) {
+                format!("{} hours", max_duration_secs / 3600)
+            } else {
+                format!("{max_duration_secs}s")
+            };
+            (
+                JobErrorCode::AudioDurationTooLong,
+                format!("This audio ({duration_secs}s) exceeds the safety duration limit ({limit})."),
+            )
+        }
+        ToolkitError::AudioOutputTooLarge { format, max_bytes } => {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            let limit = if *max_bytes >= GIB && max_bytes.is_multiple_of(GIB) {
+                format!("{} GiB", max_bytes / GIB)
+            } else {
+                format!("{max_bytes} bytes")
+            };
+            (
+                JobErrorCode::AudioOutputTooLarge,
+                format!(
+                    "Encoded {format} output exceeds the container size limit ({limit}). Try FLAC or a compressed format instead."
+                ),
+            )
+        }
         ToolkitError::Io(io_err) => {
             let message = match io_err.kind() {
                 std::io::ErrorKind::NotFound => "The source file could not be found.".to_string(),
@@ -471,6 +712,7 @@ type ProgressCallback = Arc<dyn Fn(JobProgressEvent) + Send + Sync + 'static>;
 enum QueuedPayload {
     Document(JobRequest),
     Image(ImageJobRequest),
+    Audio(AudioJobRequest),
 }
 
 impl QueuedPayload {
@@ -478,6 +720,7 @@ impl QueuedPayload {
         match self {
             QueuedPayload::Document(req) => &req.job_id,
             QueuedPayload::Image(req) => &req.job_id,
+            QueuedPayload::Audio(req) => &req.job_id,
         }
     }
 
@@ -485,6 +728,7 @@ impl QueuedPayload {
         match self {
             QueuedPayload::Document(req) => req.job_id = job_id,
             QueuedPayload::Image(req) => req.job_id = job_id,
+            QueuedPayload::Audio(req) => req.job_id = job_id,
         }
     }
 }
@@ -507,6 +751,7 @@ struct SchedulerState {
     reserved_outputs: Mutex<HashSet<PathBuf>>,
     doc_registry: Arc<ConverterRegistry>,
     image_registry: Arc<ImageConverterRegistry>,
+    audio_registry: Arc<AudioConverterRegistry>,
     staging_root: PathBuf,
     profile: PlatformResourceProfile,
 }
@@ -566,6 +811,22 @@ impl JobScheduler {
         profile: PlatformResourceProfile,
         staging_root: PathBuf,
     ) -> Self {
+        Self::with_all_registries(
+            doc_registry,
+            image_registry,
+            Arc::new(AudioConverterRegistry::with_builtin_engines()),
+            profile,
+            staging_root,
+        )
+    }
+
+    pub fn with_all_registries(
+        doc_registry: Arc<ConverterRegistry>,
+        image_registry: Arc<ImageConverterRegistry>,
+        audio_registry: Arc<AudioConverterRegistry>,
+        profile: PlatformResourceProfile,
+        staging_root: PathBuf,
+    ) -> Self {
         let state = Arc::new(SchedulerState {
             queue: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
@@ -576,6 +837,7 @@ impl JobScheduler {
             reserved_outputs: Mutex::new(HashSet::new()),
             doc_registry,
             image_registry,
+            audio_registry,
             staging_root,
             profile,
         });
@@ -621,6 +883,14 @@ impl JobScheduler {
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
         let payloads = requests.into_iter().map(QueuedPayload::Image).collect();
+        self.submit_payloads(payloads, on_event)
+    }
+
+    pub fn submit_audio_batch<F>(&self, requests: Vec<AudioJobRequest>, on_event: F) -> Vec<String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let payloads = requests.into_iter().map(QueuedPayload::Audio).collect();
         self.submit_payloads(payloads, on_event)
     }
 
@@ -850,6 +1120,7 @@ fn execute_job(state: &SchedulerState, job: QueuedJob) {
             run_document_job_inner(state, req, &job.cancel, &job.on_event)
         }
         QueuedPayload::Image(req) => run_image_job_inner(state, req, &job.cancel, &job.on_event),
+        QueuedPayload::Audio(req) => run_audio_job_inner(state, req, &job.cancel, &job.on_event),
     };
 
     match result {
@@ -1031,6 +1302,92 @@ fn run_image_job_inner(
     on_event(JobProgressEvent::Running {
         job_id: job_id.clone(),
         percent: 95,
+        stage: "Saving output file…".to_string(),
+    });
+
+    commit_output_atomically(
+        state,
+        &staged_output_path,
+        &req.input,
+        req.output_dir.as_deref(),
+        req.target_format.primary_extension(),
+        cancel,
+    )
+}
+
+fn run_audio_job_inner(
+    state: &SchedulerState,
+    req: &AudioJobRequest,
+    cancel: &CancellationToken,
+    on_event: &ProgressCallback,
+) -> ToolkitResult<(PathBuf, u64)> {
+    let job_id = &req.job_id;
+
+    cancel.check()?;
+    let staging_dir = TempJobDir::in_root(&state.staging_root, job_id)?;
+
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 5,
+        stage: "Preparing audio…".to_string(),
+    });
+
+    let mut reader = req.input.open_audio_source()?;
+    cancel.check()?;
+
+    let source_format = match req.source_format {
+        Some(fmt) => fmt,
+        None => {
+            let detected = detect_audio_format(&mut reader, Some(req.input.display_name()))
+                .ok_or(ToolkitError::UnsupportedAudioFormat)?;
+            reader.seek(SeekFrom::Start(0))?;
+            detected
+        }
+    };
+
+    if !req.target_format.is_output_supported() || source_format == req.target_format {
+        return Err(ToolkitError::UnsupportedAudioConversion {
+            source_format,
+            target_format: req.target_format,
+        });
+    }
+
+    let normalized_options = req.options.normalized();
+    let limits = state.profile.audio_safety_limits();
+    let staged_output_path = staging_dir.file_path("converted.out");
+    let ctx = AudioConversionContext {
+        options: &normalized_options,
+        limits: &limits,
+        cancel,
+        staging_dir: &staging_dir,
+    };
+
+    {
+        let file = File::create(&staged_output_path)?;
+        let mut writer = BufWriter::with_capacity(state.profile.io_buffer_bytes(), file);
+        state.audio_registry.convert_with_progress(
+            source_format,
+            req.target_format,
+            reader,
+            &mut writer,
+            &ctx,
+            |percent, stage| {
+                if !cancel.is_canceled() {
+                    on_event(JobProgressEvent::Running {
+                        job_id: job_id.clone(),
+                        percent,
+                        stage: stage.to_string(),
+                    });
+                }
+            },
+        )?;
+        writer.flush()?;
+    }
+
+    cancel.check()?;
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 96,
         stage: "Saving output file…".to_string(),
     });
 

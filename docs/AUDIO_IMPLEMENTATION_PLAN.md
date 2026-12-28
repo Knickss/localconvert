@@ -30,7 +30,7 @@
 | **Phase 2** | Streaming $O(1)$-Memory PCM DSP Pipeline (`rubato` Resampling & Channel Mixing) & Lossless Codecs (`WAV`, `AIFF`, `FLAC`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
+| **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 7** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.3.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
@@ -300,13 +300,13 @@ Complete all **12 formats (`88` of `88` conversion pairs)** in `crates/toolkit-c
 Connect `AudioConverterRegistry` (all 12 formats, 88 pairs) to `toolkit-core::jobs::JobScheduler` and expose Zero-Byte Tauri v2 IPC commands in `src-tauri`, sharing one platform-bounded worker pool, one `TempJobDir` staging lifecycle, and one `reserved_outputs` path-collision table across `Documents`, `Images`, and `Audio` without altering existing Document or Image IPC contracts.
 
 ### Implementation Tasks
-- [ ] **Extend `toolkit-core::jobs` for 3-Domain Unified Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
+- [x] **Extend `toolkit-core::jobs` for 3-Domain Unified Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
   - Extend `PlatformResourceProfile` with `#[serde(default)] audio_safety_limits: AudioSafetyLimits` (`desktop()` / `mobile()` matching `for_current_platform()`, plus `with_audio_safety_limits()` and `audio_safety_limits()`), preserving backward compatibility on `PlatformResourceProfile::custom(...)`.
   - Add `AudioFileInspection` (`path`, `name`, `parent_dir`, `size_bytes`, `detected_format: Option<AudioFormat>`, `source_role: Option<FormatRole>`, `default_target: Option<AudioFormat>`, `duration_ms: Option<u64>`, `sample_rate_hz: Option<u32>`, `channels: Option<u8>`, `bitrate_kbps: Option<u32>`, `supported: bool`, `is_directory: bool`, `error: Option<String>`) and `inspect_local_audio_path` / `inspect_local_audio_paths` (single `File::open` running `detect_audio_format` + `probe_audio_header`; if `has_audio_track == false` on a video container, set `supported: false` with a clear actionable `error: Some("This video file contains no audio track to extract.")` right at inspection time!).
   - Add `AudioJobRequest` (`job_id`, `input: InputSource`, `source_format: Option<AudioFormat>`, `target_format: AudioFormat`, `output_dir: Option<PathBuf>`, `options: AudioConversionOptions`).
   - Extend `JobErrorCode` with `no_audio_track`, `malformed_audio`, `unsupported_audio_codec`, `audio_duration_too_long`, and `audio_output_too_large`, updating `classify_error` with concise, user-friendly error messages.
   - Upgrade `JobScheduler` to hold `Arc<ConverterRegistry>`, `Arc<ImageConverterRegistry>`, and `Arc<AudioConverterRegistry>` (keeping `new()`, `with_staging_root()`, and `with_registries(...)` backward-compatible and adding `with_all_registries(...)` + `submit_audio_batch(...)`), dispatching `QueuedPayload::Document` | `QueuedPayload::Image` | `QueuedPayload::Audio` across the **same worker threads**, **`TempJobDir` staging lifecycle**, **`commit_output_atomically` pipeline**, and **`reserved_outputs` table**.
-- [ ] **Expose Zero-Byte Audio Tauri v2 Commands (`src-tauri/src/lib.rs`):**
+- [x] **Expose Zero-Byte Audio Tauri v2 Commands (`src-tauri/src/lib.rs`):**
   - Keep all existing Document and Image Tauri commands (`get_conversion_matrix`, `get_image_conversion_matrix`, `inspect_files`, `inspect_image_files`, `start_batch_conversion`, `start_image_batch_conversion`, `cancel_job`, `cancel_jobs`, `cancel_all_jobs`, `reveal_in_folder`) 100% intact.
   - Wire `AudioConverterRegistry::with_builtin_engines()` into `AppState`'s `JobScheduler` inside `.setup(...)` (ensuring zero heavy startup scanning on app launch).
   - Register new commands in `tauri::generate_handler![...]`:
