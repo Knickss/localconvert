@@ -1496,6 +1496,62 @@ impl SampleCursor {
             || self.chunk_idx >= self.table.chunk_offsets.len()
     }
 
+    fn reset(&mut self) {
+        self.sample_idx = 0;
+        self.stts_idx = 0;
+        self.stts_in_run = 0;
+        self.dts_ticks = 0;
+        self.ctts_idx = 0;
+        self.ctts_in_run = 0;
+        self.stss_idx = 0;
+        self.stsc_idx = 0;
+        self.chunk_idx = 0;
+        self.sample_in_chunk = 0;
+        self.offset_in_chunk = 0;
+    }
+
+    fn seek_to_keyframe(&mut self, target_us: i64) {
+        let mut probe = self.clone();
+        probe.reset();
+        let mut best: Option<SampleCursor> = None;
+        while !probe.is_done() {
+            let snapshot = probe.clone();
+            let Some((_, _, pts_us, _, _, is_keyframe)) = probe.next_descriptor() else {
+                break;
+            };
+            if is_keyframe {
+                if pts_us <= target_us {
+                    best = Some(snapshot);
+                } else if best.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(cursor) = best {
+            *self = cursor;
+        } else {
+            self.reset();
+        }
+    }
+
+    fn seek_to_dts(&mut self, target_dts_us: i64) {
+        let mut probe = self.clone();
+        probe.reset();
+        let mut best = probe.clone();
+        while !probe.is_done() {
+            let snapshot = probe.clone();
+            let Some((_, _, _, dts_us, _, _)) = probe.next_descriptor() else {
+                break;
+            };
+            if dts_us <= target_dts_us {
+                best = snapshot;
+            } else {
+                break;
+            }
+        }
+        *self = best;
+    }
+
     fn ticks_to_us(&self, ticks: i128) -> i64 {
         let ts = self.timescale.max(1) as i128;
         ticks
@@ -1741,6 +1797,24 @@ impl VideoDemuxStream for IsobmffDemuxStream {
             is_keyframe,
             data,
         }))
+    }
+
+    fn seek_to_keyframe(
+        &mut self,
+        target_us: i64,
+        ctx: &VideoConversionContext<'_>,
+    ) -> ToolkitResult<bool> {
+        ctx.cancel.check()?;
+        let Some(video_cursor) = self.video_cursor.as_mut() else {
+            return Ok(false);
+        };
+        video_cursor.seek_to_keyframe(target_us);
+        if let Some(audio_cursor) = self.audio_cursor.as_mut() {
+            // Prime audio decoders ~50 ms before the trim target.
+            let audio_target = target_us.saturating_sub(50_000).max(0);
+            audio_cursor.seek_to_dts(audio_target);
+        }
+        Ok(true)
     }
 }
 

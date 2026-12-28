@@ -15,13 +15,16 @@ use symphonia::core::codecs::{
 };
 use symphonia::core::formats::Packet as SymphoniaPacket;
 
-use crate::engines::audio::dsp::{audio_buffer_ref_to_interleaved_f32, sanitize_finite, AudioDspPipeline};
+use crate::engines::audio::dsp::{
+    audio_buffer_ref_to_interleaved_f32, quantize_i16, sanitize_finite, AudioDspPipeline,
+    TpdfDither,
+};
 use crate::engines::audio::opus::{
     parse_opus_head, remap_vorbis_surround_to_itu, RawOpusPacketDecoder,
 };
 use crate::engines::audio::{
     AudioBitDepth, AudioConversionContext, AudioConversionOptions, AudioEncodeSpec,
-    AudioEncodeStream, AudioSafetyLimits, AudioStreamInfo, PcmChunk,
+    AudioEncodeStream, AudioSafetyLimits, AudioStreamInfo, AudioTrimRange, PcmChunk,
 };
 use crate::engines::video::nal_bitstream::{
     annexb_sample_to_avcc, is_annexb_stream, AvccConfig, H264_NAL_PPS, H264_NAL_SPS,
@@ -43,6 +46,7 @@ const OPUS_FRAME_FRAMES: usize = 960;
 const OPUS_MAX_PACKET_FRAMES: usize = 5_760;
 const OPUS_MAX_PACKET_BYTES: usize = 4_000;
 const OPUS_PRE_SKIP: u16 = 312;
+const PCM_AVI_CHUNK_FRAMES: usize = 1_024;
 const DEFAULT_REMUX_AUDIO_BITRATE_KBPS: u16 = 192;
 const MAX_ANNEXB_PROBE_PACKETS: usize = 512;
 const MAX_ANNEXB_PROBE_VIDEO_PACKETS: usize = 64;
@@ -545,6 +549,14 @@ enum PacketAudioEncoderInner {
         packet_buf: Box<[u8; OPUS_MAX_PACKET_BYTES]>,
         emitted_samples: u64,
     },
+    Pcm16Le {
+        sample_rate_hz: u32,
+        channels: usize,
+        dither: Option<TpdfDither>,
+        pending_bytes: Vec<u8>,
+        chunk_bytes: usize,
+        emitted_frames: u64,
+    },
 }
 
 struct PacketAudioSink {
@@ -591,6 +603,23 @@ impl PacketAudioSink {
             target_format: AudioFormat::Webm,
             out_queue: VecDeque::new(),
         })
+    }
+
+    fn new_pcm16_le(sample_rate_hz: u32, channels: u8, enable_dither: bool) -> Self {
+        let ch = channels.clamp(1, 2) as usize;
+        let chunk_bytes = PCM_AVI_CHUNK_FRAMES.saturating_mul(ch).saturating_mul(2);
+        Self {
+            inner: PacketAudioEncoderInner::Pcm16Le {
+                sample_rate_hz: sample_rate_hz.max(1),
+                channels: ch,
+                dither: enable_dither.then(TpdfDither::new),
+                pending_bytes: Vec::with_capacity(chunk_bytes * 2),
+                chunk_bytes,
+                emitted_frames: 0,
+            },
+            target_format: AudioFormat::Wav,
+            out_queue: VecDeque::new(),
+        }
     }
 
     fn flush_encoder(&mut self) -> ToolkitResult<()> {
@@ -661,6 +690,35 @@ impl PacketAudioSink {
                         duration_us: Some(20_000),
                         is_keyframe: true,
                         data: packet_buf[..len].to_vec(),
+                    });
+                }
+            }
+            PacketAudioEncoderInner::Pcm16Le {
+                sample_rate_hz,
+                channels,
+                pending_bytes,
+                emitted_frames,
+                ..
+            } => {
+                if !pending_bytes.is_empty() {
+                    let bytes = core::mem::take(pending_bytes);
+                    let frames = (bytes.len() / ((*channels).saturating_mul(2)).max(1)) as u64;
+                    let pts_us = (((*emitted_frames) as i128).saturating_mul(1_000_000)
+                        / ((*sample_rate_hz).max(1) as i128))
+                        as i64;
+                    let dur_us = (frames > 0).then(|| {
+                        ((frames as u128).saturating_mul(1_000_000)
+                            / ((*sample_rate_hz).max(1) as u128))
+                            as u64
+                    });
+                    *emitted_frames = emitted_frames.saturating_add(frames);
+                    self.out_queue.push_back(DemuxedPacket {
+                        track: TrackKind::Audio,
+                        pts_us,
+                        dts_us: pts_us,
+                        duration_us: dur_us,
+                        is_keyframe: true,
+                        data: bytes,
                     });
                 }
             }
@@ -752,6 +810,40 @@ impl AudioEncodeStream for PacketAudioSink {
                     });
                 }
             }
+            PacketAudioEncoderInner::Pcm16Le {
+                sample_rate_hz,
+                channels,
+                dither,
+                pending_bytes,
+                chunk_bytes,
+                emitted_frames,
+            } => {
+                for &sample in chunk.interleaved() {
+                    let q = quantize_i16(sample, dither.as_mut());
+                    pending_bytes.extend_from_slice(&q.to_le_bytes());
+                }
+                let frame_bytes = (*channels).saturating_mul(2).max(1);
+                while pending_bytes.len() >= *chunk_bytes {
+                    ctx.cancel.check()?;
+                    let data: Vec<u8> = pending_bytes.drain(..*chunk_bytes).collect();
+                    let frames = (data.len() / frame_bytes) as u64;
+                    let pts_us = (((*emitted_frames) as i128).saturating_mul(1_000_000)
+                        / ((*sample_rate_hz).max(1) as i128))
+                        as i64;
+                    let dur_us = ((frames as u128).saturating_mul(1_000_000)
+                        / ((*sample_rate_hz).max(1) as u128))
+                        as u64;
+                    *emitted_frames = emitted_frames.saturating_add(frames);
+                    self.out_queue.push_back(DemuxedPacket {
+                        track: TrackKind::Audio,
+                        pts_us,
+                        dts_us: pts_us,
+                        duration_us: Some(dur_us),
+                        is_keyframe: true,
+                        data,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -770,6 +862,9 @@ pub struct StreamingPacketAudioTranscoder {
     target_config: AudioTrackConfig,
     audio_options: AudioConversionOptions,
     audio_limits: AudioSafetyLimits,
+    trim_us: Option<(i64, Option<i64>)>,
+    first_audio_pts_us: Option<i64>,
+    ended_early: bool,
     consecutive_errors: usize,
     decoded_any: bool,
 }
@@ -780,6 +875,16 @@ impl StreamingPacketAudioTranscoder {
         target: VideoFormat,
         src_cfg: &AudioTrackConfig,
         strip_metadata: bool,
+    ) -> ToolkitResult<Self> {
+        Self::open_with_trim(source, target, src_cfg, strip_metadata, None)
+    }
+
+    pub fn open_with_trim(
+        source: VideoFormat,
+        target: VideoFormat,
+        src_cfg: &AudioTrackConfig,
+        strip_metadata: bool,
+        trim_us: Option<(i64, Option<i64>)>,
     ) -> ToolkitResult<Self> {
         let source_format = source_to_audio_format(source);
         let decoder = PacketAudioDecoder::open(source_format, src_cfg)?;
@@ -832,6 +937,30 @@ impl StreamingPacketAudioTranscoder {
                 let sink = PacketAudioSink::new_opus(channels, bitrate_kbps)?;
                 (cfg, spec, sink)
             }
+            VideoFormat::Avi => {
+                let sr = src_cfg.sample_rate_hz.clamp(8_000, 192_000);
+                let enable_dither = src_cfg.codec != AudioCodecSummary::Pcm
+                    || src_cfg.bits_per_sample.is_none_or(|b| b > 16)
+                    || src_cfg.sample_rate_hz != sr
+                    || src_cfg.channels != channels;
+                let cfg = AudioTrackConfig {
+                    codec: AudioCodecSummary::Pcm,
+                    sample_rate_hz: sr,
+                    channels,
+                    bits_per_sample: Some(16),
+                    codec_config: b"sowt".to_vec(),
+                };
+                let spec = AudioEncodeSpec {
+                    sample_rate_hz: sr,
+                    source_sample_rate_hz: src_cfg.sample_rate_hz.max(1),
+                    channels,
+                    bit_depth: AudioBitDepth::Bit16,
+                    bitrate_kbps: 0,
+                    dither: enable_dither,
+                };
+                let sink = PacketAudioSink::new_pcm16_le(sr, channels, enable_dither);
+                (cfg, spec, sink)
+            }
             _ => {
                 return Err(ToolkitError::UnsupportedAudioCodec {
                     format: source_format,
@@ -855,9 +984,16 @@ impl StreamingPacketAudioTranscoder {
             target_config,
             audio_options,
             audio_limits: AudioSafetyLimits::for_current_platform(),
+            trim_us,
+            first_audio_pts_us: None,
+            ended_early: false,
             consecutive_errors: 0,
             decoded_any: false,
         })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.ended_early || self.dsp.as_ref().is_some_and(AudioDspPipeline::is_finished)
     }
 
     pub fn target_config(&self) -> &AudioTrackConfig {
@@ -869,6 +1005,11 @@ impl StreamingPacketAudioTranscoder {
         packet: &DemuxedPacket,
         ctx: &VideoConversionContext<'_>,
     ) -> ToolkitResult<Vec<DemuxedPacket>> {
+        if self.ended_early {
+            return Ok(Vec::new());
+        }
+        let anchor_pts = *self.first_audio_pts_us.get_or_insert(packet.pts_us);
+
         let audio_ctx = AudioConversionContext {
             options: &self.audio_options,
             limits: &self.audio_limits,
@@ -893,6 +1034,32 @@ impl StreamingPacketAudioTranscoder {
         if let Some((sr, ch, chunk)) = decoded {
             self.decoded_any = true;
             if self.dsp.is_none() {
+                let rel_trim = match self.trim_us {
+                    Some((start_us, end_us)) => {
+                        let rel_start_ms = if start_us > anchor_pts {
+                            Some(((start_us.saturating_sub(anchor_pts)) / 1_000) as u64)
+                        } else {
+                            None
+                        };
+                        let rel_end_ms = end_us
+                            .map(|e| (e.saturating_sub(anchor_pts).max(0) / 1_000) as u64);
+                        if rel_end_ms == Some(0)
+                            || matches!((rel_start_ms, rel_end_ms), (Some(s), Some(e)) if e <= s)
+                        {
+                            self.ended_early = true;
+                            return Ok(Vec::new());
+                        }
+                        if rel_start_ms.is_none() && rel_end_ms.is_none() {
+                            None
+                        } else {
+                            Some(AudioTrimRange {
+                                start_ms: rel_start_ms,
+                                end_ms: rel_end_ms,
+                            })
+                        }
+                    }
+                    None => None,
+                };
                 let source_info = AudioStreamInfo {
                     source_format: self.source_format,
                     sample_rate_hz: sr,
@@ -903,7 +1070,7 @@ impl StreamingPacketAudioTranscoder {
                 self.dsp = Some(AudioDspPipeline::new(
                     &source_info,
                     &self.target_spec,
-                    None,
+                    rel_trim,
                     self.audio_limits.max_chunk_frames,
                 )?);
             }

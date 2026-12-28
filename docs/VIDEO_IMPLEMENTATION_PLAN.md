@@ -29,7 +29,7 @@
 | **Phase 1** | Video Format Registry, Magic-Byte/Container Sniffing, `< 3 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
@@ -279,11 +279,11 @@ Complete all binary video container parsers and muxers in `crates/toolkit-core` 
 Build the constant-memory single-frame video processing pipeline (`YUV 4:2:0` ↔ `RGBA` conversion, `90°`/`180°`/`270°` rotation bake-in, aspect-ratio downscaling with even-dimension alignment, VFR→CFR timestamp pacing, and keyframe-pre-roll A/V synchronized trimming) and implement pure-Rust **`H.264`** (two-way), **`MJPEG`** (two-way), and **`HEVC / H.265`** (input rescue) video codecs coupled with synchronized streaming audio transcoding.
 
 ### Implementation Tasks
-- [ ] **Add & Audit Pure-Rust `H.264` & `HEVC` Codec Crates (`crates/toolkit-core/Cargo.toml`):**
-  - Add `rusty_h264 = { version = "0.7", default-features = false, features = ["std", "asm"] }` (`BSD-2-Clause` — **critical:** keep `default-features = false` so `global-alloc` is NOT enabled!).
-  - For `HEVC / H.265` video frame rescue decoding (`hvc1`/`hev1`/`V_MPEGH/ISO/HEVC`), evaluate `rusty_h265` (`Apache-2.0`) or `heifer-hevc-dec` (already locked at `1.11.0`, `MIT OR Apache-2.0`) and pick the cleaner multi-frame P/B-slice video decoder with single-thread worker control.
+- [x] **Add & Audit Pure-Rust `H.264` & `HEVC` Codec Crates (`crates/toolkit-core/Cargo.toml`):**
+  - Add `rusty_h264 = { version = "0.7", default-features = false, features = ["std", "asm"] }` (`BSD-2-Clause` — **critical:** keep `default-features = false` so `global-alloc` is NOT enabled!). *(Upgraded to `rusty_h264 = { version = "1.0", default-features = false, features = ["std", "asm"] }`, which removed `nasm`/`cc` assembly entirely in favor of pure-Rust portable SIMD.)*
+  - For `HEVC / H.265` video frame rescue decoding (`hvc1`/`hev1`/`V_MPEGH/ISO/HEVC`), evaluate `rusty_h265` (`Apache-2.0`) or `heifer-hevc-dec` (already locked at `1.11.0`, `MIT OR Apache-2.0`) and pick the cleaner multi-frame P/B-slice video decoder with single-thread worker control. *(Selected already-locked `heifer-hevc-dec = "1.11"` with `heifer-hevc-enc = "1.11"` in `[dev-dependencies]`.)*
   - **Mandatory Immediate Check:** Run `cargo metadata` license verification (confirming zero `GPL`/`LGPL`/`AGPL` crates) and `cargo check --package toolkit-core --target aarch64-linux-android` before writing codec wrappers!
-- [ ] **Implement Bounded Frame Buffers, Color Conversion & Transform Pipeline (`frame.rs` & `transform.rs`):**
+- [x] **Implement Bounded Frame Buffers, Color Conversion & Transform Pipeline (`frame.rs` & `transform.rs`):**
   - **Pre-Decode Safety Check:** Validate source `(width, height)` and `duration` against `VideoSafetyLimits` (`desktop()` vs `mobile()`) **before** allocating frame planes, returning `ToolkitError::VideoDimensionsTooLarge` or `VideoDurationTooLong`.
   - **Planar `Yuv420Frame` ↔ `RgbaFrame` Conversion:** Fast fixed-point BT.709 (for HD `>= 720p`) / BT.601 (for SD) conversion supporting arbitrary plane strides and 10-bit (`u16` → 8-bit `u8`) downshifting for HDR/10-bit HEVC phone clips.
   - **Canonical Rotation Normalization (`0°`, `90°`, `180°`, `270°`):** Rotate decoded `Yuv420Frame` / `RgbaFrame` planes into upright display orientation prior to scaling so vertical iPhone `.mov` / Android `.mp4` videos never come out sideways in `AVI`, `WEBM`, `MKV`, or `GIF`.
@@ -293,7 +293,7 @@ Build the constant-memory single-frame video processing pipeline (`YUV 4:2:0` �
   - **Timestamp-Driven Frame Pacer & Sample-Accurate Trim Window (`[start_ms, end_ms)`):**
     - Validate `trim`: return `ToolkitError::InvalidVideoTrimRange` if `end_ms <= start_ms` or `start_ms` exceeds file duration.
     - Seek demuxer to the nearest keyframe at or before `start_ms`, decode reference frames silently up to `start_ms`, shift emitted frame timestamps by `-start_ms`, pace/decimate frames cleanly when `options.fps` is set (or target requires CFR like `AVI`), and stop decoding immediately once `pts_ms >= end_ms`!
-- [ ] **Implement `H.264`, `MJPEG`, and `HEVC` Video Codecs + Synchronized A/V Transcoder (`codecs/h264.rs`, `codecs/mjpeg.rs`, `codecs/hevc.rs`, `transcode.rs`):**
+- [x] **Implement `H.264`, `MJPEG`, and `HEVC` Video Codecs + Synchronized A/V Transcoder (`codecs/h264.rs`, `codecs/mjpeg.rs`, `codecs/hevc.rs`, `transcode.rs`):**
   - **`H.264` (`codecs/h264.rs`):**
     - Decode Baseline/Main/High (`CAVLC` & `CABAC`, B-frame PTS reorder buffer) via `rusty_h264`.
     - Encode `YUV 4:2:0` via `rusty_h264` (configured single-threaded per job so `JobScheduler` controls total CPU concurrency), mapping `VideoQualityPreset` cleanly (`High` → `QP 20`, `Auto`/`Balanced` → `QP 25`, `Compact` → `QP 31`, keyframe GOP interval every `2 seconds`) and emitting both `avcC` configuration + frame packets.

@@ -12,9 +12,13 @@ use crate::formats::{
 };
 use crate::io::TempJobDir;
 
+pub mod codecs;
 pub mod containers;
+pub mod frame;
 pub mod nal_bitstream;
 pub mod remux;
+pub mod transcode;
+pub mod transform;
 
 static VIDEO_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -365,6 +369,16 @@ pub trait VideoDemuxStream {
         &mut self,
         ctx: &VideoConversionContext<'_>,
     ) -> ToolkitResult<Option<DemuxedPacket>>;
+
+    /// Seeks the demuxer to the nearest random-access keyframe at or before `target_us`.
+    /// Returns `Ok(true)` when supported and repositioned, or `Ok(false)` for sequential demuxers.
+    fn seek_to_keyframe(
+        &mut self,
+        _target_us: i64,
+        _ctx: &VideoConversionContext<'_>,
+    ) -> ToolkitResult<bool> {
+        Ok(false)
+    }
 }
 
 pub trait VideoDemuxer: Send + Sync {
@@ -483,6 +497,7 @@ impl VideoConverterRegistry {
         let mut registry = Self::new();
         registry.register_modern_container_engines();
         registry.register_legacy_container_engines();
+        registry.register_core_video_codecs();
         registry
     }
 
@@ -505,6 +520,16 @@ impl VideoConverterRegistry {
         self.register_demuxer(Arc::new(containers::flv::FlvDemuxer));
 
         let _ = self.register_muxer(Arc::new(containers::avi::AviMuxer));
+    }
+
+    pub fn register_core_video_codecs(&mut self) {
+        self.register_frame_decoder(Arc::new(codecs::h264::H264FrameDecoder));
+        self.register_frame_decoder(Arc::new(codecs::mjpeg::MjpegFrameDecoder));
+        self.register_frame_decoder(Arc::new(codecs::mjpeg::RawDibFrameDecoder));
+        self.register_frame_decoder(Arc::new(codecs::hevc::HevcFrameDecoder));
+
+        self.register_frame_encoder(Arc::new(codecs::h264::H264FrameEncoder));
+        self.register_frame_encoder(Arc::new(codecs::mjpeg::MjpegFrameEncoder));
     }
 
     pub fn register_demuxer(&mut self, demuxer: Arc<dyn VideoDemuxer>) {
@@ -663,10 +688,16 @@ impl VideoConverterRegistry {
             );
         }
 
-        Err(ToolkitError::MissingVideoEngine {
-            source_format: source,
-            target_format: target,
-        })
+        transcode::transcode_stream(
+            self,
+            source,
+            target,
+            demux_stream.as_mut(),
+            muxer.as_ref(),
+            output,
+            ctx,
+            &mut on_progress,
+        )
     }
 }
 

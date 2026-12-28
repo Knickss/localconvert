@@ -12,6 +12,7 @@ encoding_rs = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 html5ever = "0.40"
 heifer = { version = "1", default-features = false, features = ["heic", "avif"] }
+heifer-hevc-dec = "1.11"
 hound = "3.5"
 ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
@@ -28,6 +29,7 @@ rubato = "0.16"
 rusty-opus = "1.2"
 rusty_aac = "2.3"
 rusty_flac = "0.6"
+rusty_h264 = { version = "1.0", default-features = false, features = ["std", "asm"] }
 rusty_mp3 = "1.8"
 rusty_vorbis = "0.6"
 serde = { version = "1.0", features = ["derive"] }
@@ -42,3 +44,4 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 heifer = { version = "1", default-features = false, features = ["heic", "avif", "encoder"] }
+heifer-hevc-enc = "1.11"
