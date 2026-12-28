@@ -26,7 +26,7 @@
 
 | Phase | Title | Primary Layer | Status |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Video Format Registry, Magic-Byte/Container Sniffing, `< 3 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 1** | Video Format Registry, Magic-Byte/Container Sniffing, `< 3 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Modern Container Demuxers, Fast-Start/Indexed Muxers & Smart Lossless Remuxing (`MP4`, `MOV`, `3GP`, `MKV`, `WEBM`) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[ ] Pending` |
@@ -140,14 +140,14 @@ Formats such as `WMV` / `ASF` (proprietary Microsoft VC-1/WMV9 + WMA lacking per
 Establish the cross-platform video format domain strictly inside `crates/toolkit-core`—including the 9-format registry, `VideoCapabilityMatrix` (`48` pairs), extension-independent magic-byte & container sniffing, `< 3 ms` zero-frame-decode video header probing (including upright `tkhd` rotation dimensions), `VideoConversionOptions`, `VideoSafetyLimits`, error variants, and the `VideoConverterRegistry` / `MediaEngine` trait skeleton—without adding Cargo dependencies or touching `src-tauri/` or `src/`.
 
 ### Implementation Tasks
-- [ ] **Create `VideoFormat` & `VideoCapabilityMatrix` (`crates/toolkit-core/src/formats/video.rs`, re-exported from `formats`):**
+- [x] **Create `VideoFormat` & `VideoCapabilityMatrix` (`crates/toolkit-core/src/formats/video.rs`, re-exported from `formats`):**
   - Define `VideoFormat`:
     - Core Two-Way (`6`): `Mp4`, `Mkv`, `Webm`, `Mov`, `Avi`, `Gif` (`#[serde(rename_all = "lowercase")]`).
     - Input-Only Rescue (`3`): `Ts`, `Flv`, and `#[serde(rename = "3gp")] ThreeGp`.
   - Reuse `FormatRole` (`TwoWay` for the 6 core formats; `InputOnly` for `Ts`, `Flv`, `ThreeGp`) and `EngineTier` (`Embedded`).
   - Provide `ALL` (`9`), `CORE_TWO_WAY` (`6`), `INPUT_ONLY` (`3`), `code()` (`"MP4"`, `"MKV"`, `"WEBM"`, `"MOV"`, `"AVI"`, `"GIF"`, `"TS"`, `"FLV"`, `"3GP"`), `display_name()`, `primary_extension()`, `extensions()` (including `.m4v`, `.qt`, `.mts`, `.m2ts`, `.f4v`, `.3g2`), `from_extension()`, `supports_audio()` (`false` for `Gif`, `true` for all video containers), `supports_stream_copy()`, and sensible `default_target()` (`Mp4 → Webm`, `Mkv → Mp4`, `Webm → Mp4`, `Mov → Mp4`, `Avi → Mp4`, `Gif → Mp4`, `Ts → Mp4`, `Flv → Mp4`, `ThreeGp → Mp4`).
   - Build `VideoFormatInfo`, `VideoConversionPair`, and `VideoCapabilityMatrix::default()` generating all `48` valid pairs (`source != target` and `target.is_output_supported()`), attaching `ConversionOptionSpec` metadata per target format (`quality`, `resolution`, `fps`, `trim`, `stripMetadata` on all targets; `muteAudio` on `Mp4`/`Mkv`/`Webm`/`Mov`/`Avi`; `gifLoop` on `Gif`).
-- [ ] **Implement Extension-Independent Video Magic-Byte & Container Sniffing (`detect_video_format`):**
+- [x] **Implement Extension-Independent Video Magic-Byte & Container Sniffing (`detect_video_format`):**
   - Implement `detect_video_format<R: Read + Seek>`, `detect_video_format_from_path`, and `detect_video_format_from_bytes` ignoring misleading file extensions:
     - **`GIF`:** `b"GIF87a"` or `b"GIF89a"` with non-zero logical screen `width` and `height` (`u16` LE at bytes `6..10`).
     - **`AVI`:** `b"RIFF"` + 4-byte size + (`b"AVI "` or `b"AVIX"`), explicitly never matching `RIFF....WAVE` or `RIFF....WEBP`.
@@ -164,7 +164,7 @@ Establish the cross-platform video format domain strictly inside `crates/toolkit
     - **MPEG Transport Stream Multi-Packet Sync Sniffing (`TS` / `.mts` / `.m2ts`):**
       - **Never** match a single `0x47` (`'G'`) byte (which would misclassify plain text like `"Git..."` or `"GET /..."`!).
       - Scan within the first `4 KiB` for either `188`-byte stride (`sync at offset + k * 188`) or `192`-byte BDAV `.m2ts` stride (`sync at offset + 4 + k * 192`), requiring **at least 5 consecutive `0x47` sync packets** (or `>= 2` packets if total stream length is `< 5 * 188`, `>= 376` bytes, and an exact multiple of `188`/`192`) with `transport_error_indicator == 0` and legal `adaptation_field_control != 0b00`.
-- [ ] **Implement `< 3 ms` Zero-Frame-Decode Video Header Prober (`probe_video_header`):**
+- [x] **Implement `< 3 ms` Zero-Frame-Decode Video Header Prober (`probe_video_header`):**
   - Define `VideoCodecId` (`H264`, `Hevc`, `Vp9`, `Vp8`, `Av1`, `Mjpeg`, `RawVideo`, `Gif`, `Other(String)`), `AudioCodecSummary` (`Aac`, `Opus`, `Mp3`, `Vorbis`, `Flac`, `Alac`, `Pcm`, `Adpcm`, `Other(String)`), and `VideoHeaderMetadata`:
     - `format: VideoFormat`, `width: Option<u32>`, `height: Option<u32>` (**canonical upright display dimensions** after applying `90°`/`270°` rotation swap!), `coded_width: Option<u32>`, `coded_height: Option<u32>`, `rotation_degrees: u16` (`0`, `90`, `180`, `270`), `duration_ms: Option<u64>`, `fps: Option<f64>`, `frame_count: Option<u64>`, `video_codec: Option<VideoCodecId>`, `audio_codec: Option<AudioCodecSummary>`, `has_video_track: bool`, `has_audio_track: bool`.
   - Implement bounded header parsers (`<= 512 KiB` head/tail reads, zero pixel decode):
@@ -174,7 +174,7 @@ Establish the cross-platform video format domain strictly inside `crates/toolkit
     - **`GIF`:** Read logical screen `(width, height)` and perform a fast bounded block-skip walk (skipping LZW sub-blocks by byte length without decompressing LZW!) to count `frame_count` and sum `GraphicControlExtension` frame delays into `duration_ms` and effective `fps`.
     - **`FLV`:** Inspect header flags, optional `onMetaData` AMF0 numbers (`width`, `height`, `duration`, `framerate`), first Video Tag (`CodecID` / Enhanced FourCC + `avcC` SPS dimensions if present), and first Audio Tag (`SoundFormat`), plus tail tag timestamp read for exact `duration_ms`.
     - **`TS`:** Bounded head+tail packet scan (`<= 256 KiB` each) reading `PAT` → `PMT` stream types (`0x1B` H.264, `0x24` HEVC, `0x0F`/`0x11` AAC, `0x03`/`0x04` MP3), first video PES SPS dimensions (for H.264), and `(last_pts - first_pts) / 90` for `duration_ms`.
-- [ ] **Define Video Options, Safety Limits, Error Variants & Registry Skeleton (`crates/toolkit-core/src/engines/video/mod.rs`):**
+- [x] **Define Video Options, Safety Limits, Error Variants & Registry Skeleton (`crates/toolkit-core/src/engines/video/mod.rs`):**
   - Extend `ToolkitError` (`crates/toolkit-core/src/error.rs`) with video variants: `UnsupportedVideoFormat`, `UnsupportedVideoConversion { source_format: VideoFormat, target_format: VideoFormat }`, `MissingVideoEngine { source_format: VideoFormat, target_format: VideoFormat }`, `CannotRegisterInputOnlyVideoWriter(VideoFormat)`, `MalformedVideo { format: VideoFormat, reason: String }`, `UnsupportedVideoCodec { format: VideoFormat, codec: String }`, `NoVideoTrack { format: VideoFormat }`, `VideoDimensionsTooLarge { width: u32, height: u32, max_dimension: u32, max_pixels: u64 }`, `VideoDurationTooLong { duration_secs: u64, max_duration_secs: u64 }`, `VideoOutputTooLarge { format: VideoFormat, max_bytes: u64 }`, `InvalidVideoTrimRange { start_ms: u64, end_ms: Option<u64> }`.
   - Define `VideoQualityPreset` (`Auto` default, `High`, `Balanced`, `Compact`), `VideoResolutionPreset` (`Original` default, `P1080`, `P720`, `P480`, `P360`), `VideoTrimRange` (`start_ms: Option<u64>`, `end_ms: Option<u64>`), `VideoConversionOptions` (`quality`, `resolution`, `fps: Option<u16>`, `mute_audio: bool` default `false`, `strip_metadata: bool` default `true`, `trim: Option<VideoTrimRange>`, `gif_loop: bool` default `true` — all with `#[serde(default)]` camelCase support), and `VideoSafetyLimits` (`desktop()`: max `4096 × 4096` / `8.9 MP`, `2h` duration, `600` max GIF frames / `960 px` max default GIF width; `mobile()`: max `2560 × 1440` / `3.7 MP`, `30m` duration, `300` max GIF frames / `640 px` max default GIF width).
   - Define `VideoMediaSource` (`Read + Seek + Send + Sync`), `DemuxedPacket`, `Yuv420Frame`, `RgbaFrame`, `VideoConversionContext<'a>`, pluggable `VideoDemuxer` / `VideoMuxer` / `VideoFrameDecoder` / `VideoFrameEncoder` / `DirectVideoEngine` traits (`MediaEngine` boundary), and `VideoConverterRegistry` rejecting `InputOnly` target registrations.

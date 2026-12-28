@@ -2,6 +2,8 @@ pub mod audio;
 pub use audio::*;
 pub mod image;
 pub use image::*;
+pub mod video;
+pub use video::*;
 
 use std::fmt;
 use std::fs::File;
