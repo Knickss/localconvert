@@ -3797,6 +3797,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogg"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdab8dcd8d4052eaacaf8fb07a3ccd9a6e26efadb42878a413c68fc4af1dee2b"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4785,10 +4794,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9d452eee1affa04f1a1ab04e9fc935828840df463117af591f5230b8dde57dd"
+
+[[package]]
+name = "rusty_aac"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad17919c00d7ccf33302170fb417709c4090fd76d4c9e842a94043ca371aa33e"
+
+[[package]]
 name = "rusty_flac"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf7cdfa90826e4afc18cf8a3fc8c48c7fdc570e6e2c2fa461d16c3f3d1802563"
+
+[[package]]
+name = "rusty_mp3"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad4bac13cf26ab36a6149efe2534f8e11c947b36334eb295cd6171127712d91"
+
+[[package]]
+name = "rusty_vorbis"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af3ee5c30215b1927391f20706fa0840de3e04985cb47672e6b543794d963e95"
 
 [[package]]
 name = "rustybuzz"
@@ -6267,11 +6300,16 @@ dependencies = [
  "lopdf",
  "mitex",
  "notosans",
+ "ogg",
  "pulldown-cmark",
  "quick-xml 0.42.0",
  "resvg",
  "rubato",
+ "rusty-opus",
+ "rusty_aac",
  "rusty_flac",
+ "rusty_mp3",
+ "rusty_vorbis",
  "serde",
  "snap",
  "symphonia",

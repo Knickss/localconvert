@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Audio Format Registry, Magic-Byte/Container Sniffing, `< 2 ms` Header Probing & Domain Types | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 2** | Streaming $O(1)$-Memory PCM DSP Pipeline (`rubato` Resampling & Channel Mixing) & Lossless Codecs (`WAV`, `AIFF`, `FLAC`) | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[ ] Pending` |
+| **Phase 3** | Pure-Rust Lossy Audio Codecs & Fast-Start Container Muxers (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[ ] Pending` |
 | **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
 | **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
@@ -222,19 +222,19 @@ Build the constant-memory streaming PCM digital signal processing pipeline (samp
 Implement pure-Rust two-way decoding, encoding, and standards-compliant container muxing for all **5 lossy core audio formats** (`MP3`, `OGG`, `OPUS`, `AAC`, `M4A`), completing all **8 Core Two-Way Audio Formats (`8 × 7 = 56` core audio conversion pairs)** in `crates/toolkit-core` with zero C/FFI or copyleft dependencies.
 
 ### Implementation Tasks
-- [ ] **Add & Audit Pure-Rust Lossy Codec Crates:**
+- [x] **Add & Audit Pure-Rust Lossy Codec Crates:**
   - Add `ogg = { version = "0.9", default-features = false }` (`BSD-3-Clause`), `rusty-opus` (`BSD-3-Clause`), `rusty_mp3` (`Apache-2.0`), `rusty_vorbis` (`Apache-2.0`), and `rusty_aac` (`Apache-2.0`) to `crates/toolkit-core/Cargo.toml`.
   - Verify `cargo metadata` has zero `GPL`/`LGPL`/`AGPL` additions and `cargo check --package toolkit-core --target aarch64-linux-android` succeeds with zero warnings before proceeding.
-- [ ] **`MP3` Two-Way Engine (`crates/toolkit-core/src/engines/audio/mp3.rs`):**
+- [x] **`MP3` Two-Way Engine (`crates/toolkit-core/src/engines/audio/mp3.rs`):**
   - **Decode:** Decode MPEG-1/2/2.5 Layer I/II/III via `symphonia` (`mp3`) / `rusty_mp3`, skipping leading ID3v2 tags, trailing ID3v1/APEv2 tags, and Xing/Info silent padding frames cleanly.
   - **Encode:** Negotiate nearest legal MPEG-1/2/2.5 sample rate (`32000`/`44100`/`48000` Hz for `>= 28 kHz`, `16000`/`22050`/`24000` Hz, or `8000`/`11025`/`12000` Hz) and `1–2` channels; stream `1,152`-sample (or `576`-sample MPEG-2) PCM frames through `rusty_mp3` at the requested `options.bitrate_kbps` (`64..=320 kbps`), write a valid Xing/Info header frame for instant duration & seeking in players, and prepend a minimal UTF-8 ID3v2.4 tag **only** when `strip_metadata == false` and tags are non-empty.
-- [ ] **`OGG` Vorbis Two-Way Engine (`crates/toolkit-core/src/engines/audio/ogg_vorbis.rs`):**
+- [x] **`OGG` Vorbis Two-Way Engine (`crates/toolkit-core/src/engines/audio/ogg_vorbis.rs`):**
   - **Decode:** Decode Ogg Vorbis via `symphonia` / `rusty_vorbis`. If an input file named `.ogg` actually contains an `OpusHead` or Ogg `FLAC` logical bitstream, seamlessly route packets to the Opus or FLAC decoder so real-world misnamed `.ogg` files always succeed!
   - **Encode:** Map `options.bitrate_kbps` (`64..=320 kbps`) cleanly to Vorbis quality (`q` `-1.0..=9.0`), feed streaming PCM chunks into `rusty_vorbis`, and mux identification, comment (empty vendor-only when `strip_metadata == true`), setup, and audio packets into valid Ogg pages via `ogg::writing::PacketWriter` (`PacketWriteEndInfo::EndPage` on the 3 header packets, monotonically increasing `granulepos` on audio packets, and `PacketWriteEndInfo::EndStream` on the final packet).
-- [ ] **`OPUS` Two-Way Engine (`crates/toolkit-core/src/engines/audio/opus.rs`):**
+- [x] **`OPUS` Two-Way Engine (`crates/toolkit-core/src/engines/audio/opus.rs`):**
   - **Decode:** Demux Ogg Opus (`ogg::reading::PacketReader`), parse RFC 7845 `OpusHead` (channel count, `pre_skip`, output gain `Q7.8` dB, channel mapping family `0`/`1`) and `OpusTags`, decode packets via `rusty-opus` at `48,000 Hz`, discard the initial `pre_skip` samples and honor final-page `granulepos` end-trimming for sample-accurate duration, and apply header `output_gain` if non-zero.
   - **Encode:** Negotiate `48,000 Hz` via `rubato` (storing the original source sample rate in `OpusHead.input_sample_rate` per RFC 7845!), clamp `options.bitrate_kbps` to legal Opus bitrates (`24..=256 kbps` mono / `24..=320 kbps` stereo), encode `20 ms` (`960`-sample at `48 kHz`) frames via `rusty-opus`, and mux RFC 7845 `OpusHead` (`BOS` page) + `OpusTags` (separate header page) + audio pages (`48 kHz` granule positions including `pre_skip`, `EOS` on last packet).
-- [ ] **`AAC` (ADTS) & `M4A` (Fast-Start ISOBMFF) Two-Way Engines (`crates/toolkit-core/src/engines/audio/aac_m4a.rs`):**
+- [x] **`AAC` (ADTS) & `M4A` (Fast-Start ISOBMFF) Two-Way Engines (`crates/toolkit-core/src/engines/audio/aac_m4a.rs`):**
   - **Decode (`AAC` & `M4A`):**
     - For `.aac`: parse raw ADTS streams via `rusty_aac` (supporting both `AAC-LC` and `HE-AAC v1/v2` SBR+PS, skipping optional ID3v2 prefix).
     - For `.m4a` / `.m4b`: demux `isomp4` via `symphonia` (`alac` decoded via `symphonia`; `aac` packets + `esds` `AudioSpecificConfig` decoded via `rusty_aac` so `HE-AAC v1/v2` podcasts/voice memos decode alongside `AAC-LC`!).
@@ -242,7 +242,7 @@ Implement pure-Rust two-way decoding, encoding, and standards-compliant containe
     - Negotiate legal MPEG-4 AAC-LC sample rate (`8000..=96000` Hz, `1–2` channels) and stream `1,024`-sample frames into `rusty_aac` at `options.bitrate_kbps` (`64..=320 kbps`).
     - **`AAC` Output:** Emit standard 7-byte ADTS frame headers wrapping each encoded AAC access unit directly to the output stream.
     - **`M4A` Output (Pure-Rust Fast-Start ISOBMFF Muxer):** Stream raw encoded AAC access units to a temporary payload scratch file inside `TempJobDir` while recording compact `u32` packet sizes, then emit a standards-compliant fast-start `.m4a` (`ftyp` major brand `M4A ` + compatible `isom`/`mp42`, `moov` placed **before** `mdat` containing `mvhd`, `trak`/`tkhd`/`mdia`/`mdhd`/`hdlr=soun`/`minf`/`smhd`/`dinf`/`stbl` with `mp4a` + `esds` `AudioSpecificConfig`, `stts`, `stsc`, `stsz`, `stco`—automatically upgrading to 64-bit `co64` if `mdat` offset exceeds `u32::MAX`—and optional `udta`/`meta`/`ilst` safe tags only when `strip_metadata == false`, followed by streaming `mdat` in `64 KiB` chunks).
-- [ ] **Wire All 8 Core Two-Way Formats into `AudioConverterRegistry::with_builtin_engines()`.**
+- [x] **Wire All 8 Core Two-Way Formats into `AudioConverterRegistry::with_builtin_engines()`.**
 
 ### Verification & Exit Criteria
 - Integration test suite `crates/toolkit-core/tests/audio_lossy_conversions.rs` covering:

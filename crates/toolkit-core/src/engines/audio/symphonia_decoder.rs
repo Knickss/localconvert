@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use symphonia::core::codecs::{
-    CodecType, Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_PCM_F32BE,
+    CodecParameters, CodecType, Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_PCM_F32BE,
     CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
 };
 use symphonia::core::errors::Error as SymphoniaError;
@@ -333,12 +333,12 @@ impl AudioDecodeStream for SymphoniaDecodeStream {
     }
 }
 
-pub fn open_symphonia_stream(
+pub(crate) fn probe_symphonia_format(
     format: AudioFormat,
     input: Box<dyn AudioMediaSource>,
     fallback_tags: AudioTags,
     ctx: &AudioConversionContext<'_>,
-) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+) -> ToolkitResult<(Box<dyn FormatReader>, AudioTags)> {
     ctx.cancel.check()?;
     let adapter = SymphoniaMediaSourceAdapter::new(input);
     let mss = MediaSourceStream::new(Box::new(adapter), Default::default());
@@ -380,14 +380,18 @@ pub fn open_symphonia_stream(
         merge_tags(&mut tags, fallback_tags);
     }
 
-    let (track_id, codec_params) = probed
-        .format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .map(|track| (track.id, track.codec_params.clone()))
-        .ok_or(ToolkitError::NoAudioTrack { format })?;
+    Ok((probed.format, tags))
+}
 
+pub(crate) fn open_symphonia_track_stream(
+    format: AudioFormat,
+    format_reader: Box<dyn FormatReader>,
+    track_id: u32,
+    codec_params: CodecParameters,
+    tags: AudioTags,
+    ctx: &AudioConversionContext<'_>,
+) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+    ctx.cancel.check()?;
     let decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| match err {
@@ -414,7 +418,7 @@ pub fn open_symphonia_stream(
 
     let mut stream = SymphoniaDecodeStream {
         source_format: format,
-        format_reader: probed.format,
+        format_reader,
         decoder,
         track_id,
         info: AudioStreamInfo {
@@ -444,4 +448,22 @@ pub fn open_symphonia_stream(
     }
 
     Ok(Box::new(stream))
+}
+
+pub fn open_symphonia_stream(
+    format: AudioFormat,
+    input: Box<dyn AudioMediaSource>,
+    fallback_tags: AudioTags,
+    ctx: &AudioConversionContext<'_>,
+) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+    let (format_reader, tags) = probe_symphonia_format(format, input, fallback_tags, ctx)?;
+
+    let (track_id, codec_params) = format_reader
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .map(|track| (track.id, track.codec_params.clone()))
+        .ok_or(ToolkitError::NoAudioTrack { format })?;
+
+    open_symphonia_track_stream(format, format_reader, track_id, codec_params, tags, ctx)
 }

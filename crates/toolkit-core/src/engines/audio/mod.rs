@@ -12,9 +12,13 @@ use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{AudioFormat, EngineTier, FormatRole};
 use crate::io::TempJobDir;
 
+pub mod aac_m4a;
 pub mod aiff;
 pub mod dsp;
 pub mod flac;
+pub mod mp3;
+pub mod ogg_vorbis;
+pub mod opus;
 pub mod symphonia_decoder;
 pub mod wav;
 
@@ -497,7 +501,8 @@ impl AudioConverterRegistry {
     pub fn with_builtin_engines() -> Self {
         let mut registry = Self::new();
         registry.register_lossless_engines();
-        // Phase 3-4 register lossy codecs and video-container audio extractors here.
+        registry.register_lossy_engines();
+        // Phase 4 registers video-container audio extractors here.
         registry
     }
 
@@ -510,6 +515,23 @@ impl AudioConverterRegistry {
 
         self.register_decoder(Arc::new(flac::FlacDecoder));
         let _ = self.register_encoder(Arc::new(flac::FlacEncoder));
+    }
+
+    pub fn register_lossy_engines(&mut self) {
+        self.register_decoder(Arc::new(mp3::Mp3Decoder));
+        let _ = self.register_encoder(Arc::new(mp3::Mp3Encoder));
+
+        self.register_decoder(Arc::new(ogg_vorbis::OggVorbisDecoder));
+        let _ = self.register_encoder(Arc::new(ogg_vorbis::OggVorbisEncoder));
+
+        self.register_decoder(Arc::new(opus::OpusDecoder));
+        let _ = self.register_encoder(Arc::new(opus::OpusEncoder));
+
+        self.register_decoder(Arc::new(aac_m4a::AacDecoder));
+        let _ = self.register_encoder(Arc::new(aac_m4a::AacEncoder));
+
+        self.register_decoder(Arc::new(aac_m4a::M4aDecoder));
+        let _ = self.register_encoder(Arc::new(aac_m4a::M4aEncoder));
     }
 
     pub fn register_decoder(&mut self, decoder: Arc<dyn AudioDecoder>) {
