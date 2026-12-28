@@ -1083,7 +1083,7 @@ fn parse_mvhd_duration_ms<R: Read + Seek>(
         return None;
     }
     let mut header = [0u8; 32];
-    let to_read = (len as usize).min(header.len());
+    let to_read = len.min(header.len() as u64) as usize;
     read_up_to(reader, &mut header[..to_read]).ok()?;
 
     let version = header[0];
@@ -1818,7 +1818,11 @@ fn probe_opus_header<R: Read + Seek>(
     if reader.seek(SeekFrom::Start(detected.payload_pos)).is_err() {
         return meta;
     }
-    let mut prefix = vec![0u8; 512.min(detected.stream_end.saturating_sub(detected.payload_pos) as usize)];
+    let prefix_len = detected
+        .stream_end
+        .saturating_sub(detected.payload_pos)
+        .min(512) as usize;
+    let mut prefix = vec![0u8; prefix_len];
     let Ok(n) = read_up_to(reader, &mut prefix) else {
         return meta;
     };

@@ -387,7 +387,7 @@ impl AacPacketDecodeStream {
         let mut end_frame = frames;
 
         if self.remaining_delay > 0 {
-            let skip = (self.remaining_delay as usize).min(end_frame);
+            let skip = self.remaining_delay.min(end_frame as u64) as usize;
             start_frame += skip;
             self.remaining_delay -= skip as u64;
         }

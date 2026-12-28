@@ -500,7 +500,7 @@ fn parse_track_entry<R: Read + Seek + ?Sized>(
                 }
             }
             ID_CODEC_PRIVATE => {
-                if len as usize <= MAX_CODEC_PRIVATE_BYTES {
+                if len <= MAX_CODEC_PRIVATE_BYTES as u64 {
                     let mut buf = vec![0u8; len as usize];
                     if reader.read_exact(&mut buf).is_ok() {
                         track.codec_private = Some(buf);

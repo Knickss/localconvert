@@ -413,10 +413,26 @@ pub(crate) fn probe_symphonia_format(
             &MetadataOptions::default(),
         )
         .map_err(|err| match err {
-            SymphoniaError::Unsupported(msg) => ToolkitError::UnsupportedAudioCodec {
-                format,
-                codec: msg.to_string(),
-            },
+            SymphoniaError::Unsupported(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("no suitable format reader")
+                    || lower.contains("missing ftyp")
+                    || lower.contains("missing moov")
+                    || lower.contains("not a matroska")
+                    || lower.contains("missing segment")
+                    || lower.contains("end of stream")
+                {
+                    ToolkitError::MalformedAudio {
+                        format,
+                        reason: msg.to_string(),
+                    }
+                } else {
+                    ToolkitError::UnsupportedAudioCodec {
+                        format,
+                        codec: msg.to_string(),
+                    }
+                }
+            }
             other => ToolkitError::MalformedAudio {
                 format,
                 reason: other.to_string(),

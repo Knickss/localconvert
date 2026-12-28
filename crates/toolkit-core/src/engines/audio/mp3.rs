@@ -125,8 +125,13 @@ fn parse_id3v2_frames(major_ver: u8, flags: u8, body: &[u8], tags: &mut AudioTag
                 None => return,
             }
         } else {
-            u32::from_be_bytes([ext_bytes[0], ext_bytes[1], ext_bytes[2], ext_bytes[3]]) as usize
-                + 4
+            match (u32::from_be_bytes([ext_bytes[0], ext_bytes[1], ext_bytes[2], ext_bytes[3]])
+                as usize)
+                .checked_add(4)
+            {
+                Some(v) => v,
+                None => return,
+            }
         };
         if ext_len > body.len() {
             return;
@@ -136,7 +141,10 @@ fn parse_id3v2_frames(major_ver: u8, flags: u8, body: &[u8], tags: &mut AudioTag
 
     let mut album_artist: Option<String> = None;
     for _ in 0..512 {
-        let Some(frame_hdr) = body.get(offset..offset + 10) else {
+        let Some(hdr_end) = offset.checked_add(10) else {
+            break;
+        };
+        let Some(frame_hdr) = body.get(offset..hdr_end) else {
             break;
         };
         if frame_hdr[0] == 0 {
@@ -487,7 +495,7 @@ impl RustyMp3DecodeStream {
                         self.decoder.flush();
                         continue;
                     }
-                    let to_read = (self.bytes_remaining as usize).min(self.read_buf.len());
+                    let to_read = self.bytes_remaining.min(self.read_buf.len() as u64) as usize;
                     if to_read == 0 {
                         self.input_eof = true;
                         self.decoder.flush();

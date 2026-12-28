@@ -32,7 +32,7 @@
 | **Phase 4** | Video-Container Audio Track Extraction (`MP4`, `MOV`, `MKV`, `WEBM`) & Full 88-Pair Registry Completion | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Unified 3-Domain `JobScheduler` (`Documents` + `Images` + `Audio`) & Zero-Byte Audio Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 6** | Sidebar Activation, 3-Tab Queue Isolation & Audio Converter Workspace UI | `src/` (React + TS) | `[x] Completed` |
-| **Phase 7** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.3.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
+| **Phase 7** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.3.0` Production Windows Build | Full Workspace & CI | `[x] Completed` |
 
 ---
 
@@ -369,7 +369,7 @@ Activate the **`Audio`** navigation tab in the React frontend, preserve isolated
 Audit all audio sniffing, demuxing, DSP, and codec code for panics, add the end-to-end stress & fuzz hardening test suite, bump the workspace version to **`v0.3.0`**, update `README.md` and bundle metadata for Document + Image + Audio conversion, verify all CI guardrails, and build the production LTO Windows `.exe` and NSIS installer with `SHA256SUMS.txt`.
 
 ### Implementation Tasks
-- [ ] **Panic Audit & End-to-End Stress Hardening Suite (`crates/toolkit-core/tests/audio_stress_hardening.rs`):**
+- [x] **Panic Audit & End-to-End Stress Hardening Suite (`crates/toolkit-core/tests/audio_stress_hardening.rs`):**
   - Audit every file under `crates/toolkit-core/src/formats/audio.rs` and `crates/toolkit-core/src/engines/audio/` to confirm **zero** non-test `unwrap()`, `expect()`, `panic!()`, or unchecked slice indexing on untrusted input bytes.
   - Add cross-cutting stress & regression tests covering:
     - **Misnamed real-world files:** WhatsApp/Telegram `.opus` voice note saved as `voice.ogg`, ID3v2-prefixed `.flac` saved as `track.mp3`, `.m4a` audio saved as `clip.mp4` vs video `.mp4` saved as `clip.m4a`, `.webm` saved as `recording.mkv`, and UTF-16 BOM text saved as `fake.mp3` (cleanly rejected).
@@ -377,15 +377,15 @@ Audit all audio sniffing, demuxing, DSP, and codec code for panics, add the end-
     - **Parallel output collision & input preservation:** Simultaneous `lecture.mp4` + `lecture.wav` + pre-existing sentinel `lecture.mp3` in the same destination folder produce `lecture (1).mp3` and `lecture (2).mp3` without touching `lecture.mp3` or original inputs, leaving zero `.localconvert-*.tmp` or staging directories behind.
     - **Live `JobScheduler` mid-flight cancellation:** Cancel active multi-second `WAV → OPUS`, `FLAC → MP3`, and `MP4 → M4A` jobs mid-conversion, confirming rapid cooperative termination and complete `TempJobDir` cleanup.
     - **Truncated & corrupted byte resilience:** Feed 0-byte, 4-byte, half-header, and mutated-payload inputs across all 12 audio/video formats (`MP3`, `WAV`, `FLAC`, `M4A`, `AAC`, `OGG`, `OPUS`, `AIFF`, `MP4`, `MOV`, `MKV`, `WEBM`), asserting clean `MalformedAudio` / `NoAudioTrack` / `UnsupportedAudioFormat` errors with zero panics.
-- [ ] **Bump Workspace Version & Metadata to `0.3.0`:**
+- [x] **Bump Workspace Version & Metadata to `0.3.0`:**
   - Update version from `0.2.0` to `0.3.0` in root `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json` (syncing `Cargo.lock` via `cargo check`).
   - Update package/bundle descriptions in `crates/toolkit-core/Cargo.toml`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` (`shortDescription` and `longDescription`) to cover **Document, Image, and Audio** conversion.
-- [ ] **Update Public `README.md` & Verify CI Guardrails:**
+- [x] **Update Public `README.md` & Verify CI Guardrails:**
   - Update `README.md` for LocalConvert `v0.3.0` (**100% offline, native local document, image, and audio converter**):
     - Update release installer filename references to `LocalConvert_0.3.0_x64-setup.exe`.
     - Add a **Supported Audio Formats (v0.3 — 12 Formats, 88 Conversion Pairs)** section documenting the 8 Core Two-Way formats (`MP3`, `WAV`, `FLAC`, `M4A`, `AAC`, `OGG`, `OPUS`, `AIFF`), the 4 Input-Only Audio-Extraction formats (`MP4`, `MOV`, `MKV`, `WEBM`), and built-in offline options (bitrate `64–320 kbps`, `rubato` sample-rate conversion, mono/stereo/surround mixing, `16`/`24`/`32-bit float` lossless depth, and default ID3/metadata tag stripping).
   - Run the exact Python validation checks from `.github/workflows/ci.yml` (`pr-guardrails`: version alignment across all 3 manifests, offline capabilities/CSP intact, permissive licenses in `cargo metadata`, and zero `tauri`/`winapi`/`windows-sys` in `cargo tree -p toolkit-core --target aarch64-linux-android`).
-- [ ] **Production Windows Release Build & Checksums *(Hold Git Commit/Tag/Push for User Approval)*:**
+- [x] **Production Windows Release Build & Checksums *(Hold Git Commit/Tag/Push for User Approval)*:**
   - Run `npm run tauri build` to compile the fat-LTO standalone `target/release/localconvert.exe` and NSIS `LocalConvert_0.3.0_x64-setup.exe` (note: if running inside an offline sandbox where cached NSIS bundling fails DNS lookup, run `npx tauri bundle --bundles nsis` outside the sandbox after compiling `localconvert.exe` inside the sandbox).
   - Generate `SHA256SUMS.txt` for `LocalConvert_0.3.0_x64-setup.exe` and `localconvert.exe` and record exact byte sizes and SHA-256 digests in `docs/ARCHITECTURE.md` (Section 7 — Living Agent Log).
   - **Git Safety (`AGENTS.md`):** Do **not** commit, tag `v0.3.0`, push, or run `gh release create` unless explicitly requested by the user.

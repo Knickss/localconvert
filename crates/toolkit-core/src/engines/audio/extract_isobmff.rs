@@ -125,7 +125,7 @@ fn parse_mvhd_timescale<R: Read + Seek + ?Sized>(reader: &mut R, start: u64, end
         return None;
     }
     let mut hdr = [0u8; 24];
-    let to_read = (len as usize).min(hdr.len());
+    let to_read = len.min(hdr.len() as u64) as usize;
     if !read_exact_at(reader, start, &mut hdr[..to_read]) {
         return None;
     }
@@ -146,7 +146,7 @@ fn parse_mdhd<R: Read + Seek + ?Sized>(reader: &mut R, start: u64, end: u64) -> 
         return (None, None);
     }
     let mut hdr = [0u8; 32];
-    let to_read = (len as usize).min(hdr.len());
+    let to_read = len.min(hdr.len() as u64) as usize;
     if !read_exact_at(reader, start, &mut hdr[..to_read]) {
         return (None, None);
     }
@@ -293,7 +293,7 @@ fn parse_esds_oti<R: Read + Seek + ?Sized>(reader: &mut R, start: u64, end: u64)
             while pos < desc_end {
                 let (inner_tag, inner_len) = read_esds_descriptor_header(&data, &mut pos)?;
                 let inner_end = pos.checked_add(inner_len)?.min(desc_end);
-                if inner_tag == 0x04 {
+                if inner_tag == 0x04 && pos < inner_end {
                     return data.get(pos).copied();
                 }
                 pos = inner_end;

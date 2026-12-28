@@ -244,7 +244,10 @@ pub(crate) fn parse_vorbis_comment_payload(payload: &[u8], strip_metadata: bool)
     let Some(count_off) = 4usize.checked_add(vendor_len) else {
         return tags;
     };
-    let Some(count_bytes) = payload.get(count_off..count_off + 4) else {
+    let Some(count_end) = count_off.checked_add(4) else {
+        return tags;
+    };
+    let Some(count_bytes) = payload.get(count_off..count_end) else {
         return tags;
     };
     let comment_count =
@@ -258,7 +261,10 @@ pub(crate) fn parse_vorbis_comment_payload(payload: &[u8], strip_metadata: bool)
     let mut year_fallback: Option<String> = None;
 
     for _ in 0..comment_count {
-        let Some(len_bytes) = payload.get(pos..pos + 4) else {
+        let Some(len_end) = pos.checked_add(4) else {
+            break;
+        };
+        let Some(len_bytes) = payload.get(pos..len_end) else {
             break;
         };
         let entry_len =
@@ -633,7 +639,10 @@ impl OggOpusDecodeStream {
 
             // RFC 7845 end-trimming against EOS granule position.
             if is_eos && eos_granule != u64::MAX && self.decoded_total_48k > eos_granule {
-                let excess = (self.decoded_total_48k - eos_granule) as usize;
+                let excess = self
+                    .decoded_total_48k
+                    .saturating_sub(eos_granule)
+                    .min(end_frame as u64) as usize;
                 end_frame = end_frame.saturating_sub(excess);
             }
 
@@ -933,7 +942,7 @@ impl AudioDecodeStream for ContainerOpusDecodeStream {
             let mut start_frame = 0usize;
             let mut end_frame = frames;
             if self.remaining_pre_skip > 0 {
-                let skip = (self.remaining_pre_skip as usize).min(end_frame);
+                let skip = self.remaining_pre_skip.min(end_frame as u64) as usize;
                 start_frame += skip;
                 self.remaining_pre_skip -= skip as u64;
             }
