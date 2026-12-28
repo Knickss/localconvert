@@ -12,12 +12,13 @@ use crate::engines::{
     AudioConversionContext, AudioConversionOptions, AudioConverterRegistry, AudioSafetyLimits,
     CancellationToken, ConversionContext, ConversionOptions, ConverterRegistry,
     ImageConversionContext, ImageConversionOptions, ImageConverterRegistry, ImageSafetyLimits,
+    VideoConversionContext, VideoConversionOptions, VideoConverterRegistry, VideoSafetyLimits,
 };
 use crate::error::{ToolkitError, ToolkitResult};
 use crate::formats::{
     detect_audio_format, detect_format, detect_format_from_path, detect_image_format,
-    probe_audio_header_from_file, probe_image_header, AudioFormat, DocFormat, FormatRole,
-    ImageFormat,
+    detect_video_format, probe_audio_header_from_file, probe_image_header, probe_video_header,
+    AudioFormat, DocFormat, FormatRole, ImageFormat, VideoFormat,
 };
 use crate::io::{
     commit_staged_file_atomically, default_staging_root, normalize_path_reservation_key,
@@ -26,6 +27,19 @@ use crate::io::{
 
 const MAX_COMMIT_COLLISION_RETRIES: usize = 32;
 static FALLBACK_JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn default_max_concurrent_video_jobs() -> usize {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        1
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 4))
+            .unwrap_or(1)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,18 +50,25 @@ pub struct PlatformResourceProfile {
     image_safety_limits: ImageSafetyLimits,
     #[serde(default)]
     audio_safety_limits: AudioSafetyLimits,
+    #[serde(default)]
+    video_safety_limits: VideoSafetyLimits,
+    #[serde(default = "default_max_concurrent_video_jobs")]
+    max_concurrent_video_jobs: usize,
 }
 
 impl PlatformResourceProfile {
     pub fn desktop() -> Self {
-        let max_concurrent_jobs = thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1).max(1))
+        let logical_cpus = thread::available_parallelism()
+            .map(|n| n.get())
             .unwrap_or(1);
+        let max_concurrent_jobs = logical_cpus.saturating_sub(1).max(1);
         Self {
             max_concurrent_jobs,
             io_buffer_bytes: 256 * 1024,
             image_safety_limits: ImageSafetyLimits::desktop(),
             audio_safety_limits: AudioSafetyLimits::desktop(),
+            video_safety_limits: VideoSafetyLimits::desktop(),
+            max_concurrent_video_jobs: (logical_cpus / 2).clamp(1, 4),
         }
     }
 
@@ -60,6 +81,8 @@ impl PlatformResourceProfile {
             io_buffer_bytes: 64 * 1024,
             image_safety_limits: ImageSafetyLimits::mobile(),
             audio_safety_limits: AudioSafetyLimits::mobile(),
+            video_safety_limits: VideoSafetyLimits::mobile(),
+            max_concurrent_video_jobs: 1,
         }
     }
 
@@ -75,11 +98,18 @@ impl PlatformResourceProfile {
     }
 
     pub fn custom(max_concurrent_jobs: usize, io_buffer_bytes: usize) -> Self {
+        let max_concurrent_jobs = max_concurrent_jobs.max(1);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let max_concurrent_video_jobs = 1;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let max_concurrent_video_jobs = max_concurrent_jobs.clamp(1, 4);
         Self {
-            max_concurrent_jobs: max_concurrent_jobs.max(1),
+            max_concurrent_jobs,
             io_buffer_bytes: io_buffer_bytes.max(8 * 1024),
             image_safety_limits: ImageSafetyLimits::for_current_platform(),
             audio_safety_limits: AudioSafetyLimits::for_current_platform(),
+            video_safety_limits: VideoSafetyLimits::for_current_platform(),
+            max_concurrent_video_jobs,
         }
     }
 
@@ -90,6 +120,16 @@ impl PlatformResourceProfile {
 
     pub fn with_audio_safety_limits(mut self, limits: AudioSafetyLimits) -> Self {
         self.audio_safety_limits = limits;
+        self
+    }
+
+    pub fn with_video_safety_limits(mut self, limits: VideoSafetyLimits) -> Self {
+        self.video_safety_limits = limits;
+        self
+    }
+
+    pub fn with_max_concurrent_video_jobs(mut self, max: usize) -> Self {
+        self.max_concurrent_video_jobs = max.clamp(1, self.max_concurrent_jobs);
         self
     }
 
@@ -107,6 +147,14 @@ impl PlatformResourceProfile {
 
     pub fn audio_safety_limits(&self) -> AudioSafetyLimits {
         self.audio_safety_limits
+    }
+
+    pub fn video_safety_limits(&self) -> VideoSafetyLimits {
+        self.video_safety_limits
+    }
+
+    pub fn max_concurrent_video_jobs(&self) -> usize {
+        self.max_concurrent_video_jobs
     }
 }
 
@@ -156,6 +204,29 @@ pub struct AudioFileInspection {
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u8>,
     pub bitrate_kbps: Option<u32>,
+    pub supported: bool,
+    pub is_directory: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoFileInspection {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub detected_format: Option<VideoFormat>,
+    pub source_role: Option<FormatRole>,
+    pub default_target: Option<VideoFormat>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub fps: Option<f64>,
+    pub frame_count: Option<u64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub has_audio_track: bool,
     pub supported: bool,
     pub is_directory: bool,
     pub error: Option<String>,
@@ -491,6 +562,177 @@ pub fn inspect_local_audio_paths<S: AsRef<str>>(paths: &[S]) -> Vec<AudioFileIns
         .collect()
 }
 
+pub fn inspect_local_video_path(path: &Path) -> VideoFileInspection {
+    let (path_string, name, parent_dir) = extract_path_parts(path);
+
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return VideoFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes: None,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                fps: None,
+                frame_count: None,
+                video_codec: None,
+                audio_codec: None,
+                has_audio_track: false,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    if metadata.is_dir() {
+        return VideoFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes: None,
+            detected_format: None,
+            source_role: None,
+            default_target: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            fps: None,
+            frame_count: None,
+            video_codec: None,
+            audio_codec: None,
+            has_audio_track: false,
+            supported: false,
+            is_directory: true,
+            error: Some("Folders cannot be converted directly.".to_string()),
+        };
+    }
+
+    let size_bytes = Some(metadata.len());
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return VideoFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                fps: None,
+                frame_count: None,
+                video_codec: None,
+                audio_codec: None,
+                has_audio_track: false,
+                supported: false,
+                is_directory: false,
+                error: Some(format_io_access_error(&err)),
+            };
+        }
+    };
+
+    let filename_hint = path.file_name().and_then(|s| s.to_str());
+    match probe_video_header(&mut file, filename_hint) {
+        Some(meta) if !meta.has_video_track => {
+            let error = if meta.has_audio_track {
+                "This media file contains no video track. Use the Audio tab to convert it."
+                    .to_string()
+            } else {
+                "This media file contains no playable video track.".to_string()
+            };
+            VideoFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: Some(meta.format),
+                source_role: Some(meta.format.role()),
+                default_target: Some(meta.format.default_target()),
+                width: None,
+                height: None,
+                duration_ms: None,
+                fps: None,
+                frame_count: None,
+                video_codec: None,
+                audio_codec: meta.audio_codec.map(|c| c.label().to_string()),
+                has_audio_track: meta.has_audio_track,
+                supported: false,
+                is_directory: false,
+                error: Some(error),
+            }
+        }
+        Some(meta) => VideoFileInspection {
+            path: path_string,
+            name,
+            parent_dir,
+            size_bytes,
+            detected_format: Some(meta.format),
+            source_role: Some(meta.format.role()),
+            default_target: Some(meta.format.default_target()),
+            width: meta.width,
+            height: meta.height,
+            duration_ms: meta.duration_ms,
+            fps: meta.fps,
+            frame_count: meta.frame_count,
+            video_codec: meta.video_codec.map(|c| c.label().to_string()),
+            audio_codec: meta.audio_codec.map(|c| c.label().to_string()),
+            has_audio_track: meta.has_audio_track,
+            supported: true,
+            is_directory: false,
+            error: None,
+        },
+        None => {
+            // detect_video_format intentionally returns None for .m4a and audio-only .mp4;
+            // reuse the open handle to give users an actionable Audio-tab hint.
+            let _ = file.seek(SeekFrom::Start(0));
+            let is_audio_only = detect_audio_format(&mut file, None).is_some();
+            let error = if is_audio_only {
+                "This media file contains no video track. Use the Audio tab to convert it."
+                    .to_string()
+            } else {
+                "Unsupported or unrecognized video format.".to_string()
+            };
+            VideoFileInspection {
+                path: path_string,
+                name,
+                parent_dir,
+                size_bytes,
+                detected_format: None,
+                source_role: None,
+                default_target: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                fps: None,
+                frame_count: None,
+                video_codec: None,
+                audio_codec: None,
+                has_audio_track: is_audio_only,
+                supported: false,
+                is_directory: false,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+pub fn inspect_local_video_paths<S: AsRef<str>>(paths: &[S]) -> Vec<VideoFileInspection> {
+    paths
+        .iter()
+        .map(|entry| inspect_local_video_path(Path::new(entry.as_ref())))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobErrorCode {
@@ -507,6 +749,13 @@ pub enum JobErrorCode {
     UnsupportedAudioCodec,
     AudioDurationTooLong,
     AudioOutputTooLarge,
+    NoVideoTrack,
+    MalformedVideo,
+    UnsupportedVideoCodec,
+    VideoDimensionsTooLarge,
+    VideoDurationTooLong,
+    VideoOutputTooLarge,
+    InvalidVideoTrimRange,
     IoError,
     InternalError,
 }
@@ -572,6 +821,18 @@ pub struct AudioJobRequest {
     pub output_dir: Option<PathBuf>,
     #[serde(default)]
     pub options: AudioConversionOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoJobRequest {
+    pub job_id: String,
+    pub input: InputSource,
+    pub source_format: Option<VideoFormat>,
+    pub target_format: VideoFormat,
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub options: VideoConversionOptions,
 }
 
 pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
@@ -693,6 +954,104 @@ pub fn classify_error(err: &ToolkitError) -> (JobErrorCode, String) {
                 ),
             )
         }
+        ToolkitError::UnsupportedVideoFormat => (
+            JobErrorCode::UnsupportedFormat,
+            "This video format is not supported or could not be recognized.".to_string(),
+        ),
+        ToolkitError::UnsupportedVideoConversion {
+            source_format,
+            target_format,
+        } => (
+            JobErrorCode::UnsupportedConversion,
+            format!("Converting from {source_format} to {target_format} is not supported."),
+        ),
+        ToolkitError::NoVideoTrack { format } => (
+            JobErrorCode::NoVideoTrack,
+            format!(
+                "This {format} file contains no video track. Use the Audio tab to convert audio-only media."
+            ),
+        ),
+        ToolkitError::MalformedVideo { format, reason } => (
+            JobErrorCode::MalformedVideo,
+            format!("Could not read {format} video: {reason}"),
+        ),
+        ToolkitError::UnsupportedVideoCodec { format, codec } => (
+            JobErrorCode::UnsupportedVideoCodec,
+            format!("Unsupported video codec ({codec}) inside this {format} file."),
+        ),
+        ToolkitError::VideoDimensionsTooLarge {
+            width,
+            height,
+            max_dimension,
+            max_pixels,
+        } => {
+            let pixel_limit = if *max_pixels >= 1_000_000 {
+                if max_pixels.is_multiple_of(1_000_000) {
+                    format!("{} MP", max_pixels / 1_000_000)
+                } else {
+                    format!("{:.1} MP", (*max_pixels as f64) / 1_000_000.0)
+                }
+            } else {
+                format!("{max_pixels} pixels")
+            };
+            (
+                JobErrorCode::VideoDimensionsTooLarge,
+                format!(
+                    "This video ({width} × {height} px) exceeds safety limits (max {max_dimension} px per side, {pixel_limit})."
+                ),
+            )
+        }
+        ToolkitError::VideoDurationTooLong {
+            duration_secs,
+            max_duration_secs,
+        } => {
+            let limit = if *max_duration_secs >= 3600 && max_duration_secs.is_multiple_of(3600) {
+                let hours = max_duration_secs / 3600;
+                if hours == 1 {
+                    "1 hour".to_string()
+                } else {
+                    format!("{hours} hours")
+                }
+            } else if *max_duration_secs >= 60 && max_duration_secs.is_multiple_of(60) {
+                let mins = max_duration_secs / 60;
+                if mins == 1 {
+                    "1 minute".to_string()
+                } else {
+                    format!("{mins} minutes")
+                }
+            } else {
+                format!("{max_duration_secs}s")
+            };
+            (
+                JobErrorCode::VideoDurationTooLong,
+                format!("This video ({duration_secs}s) exceeds the safety duration limit ({limit})."),
+            )
+        }
+        ToolkitError::VideoOutputTooLarge { format, max_bytes } => {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            let limit = if *max_bytes >= GIB && max_bytes.is_multiple_of(GIB) {
+                format!("{} GiB", max_bytes / GIB)
+            } else {
+                format!("{max_bytes} bytes")
+            };
+            (
+                JobErrorCode::VideoOutputTooLarge,
+                format!(
+                    "Encoded {format} output exceeds the container size limit ({limit}). Try MP4, MKV, or a more compact preset."
+                ),
+            )
+        }
+        ToolkitError::InvalidVideoTrimRange { start_ms, end_ms } => {
+            let message = match end_ms {
+                Some(end) if *end <= *start_ms => format!(
+                    "Invalid trim range: end time ({end} ms) must be after start time ({start_ms} ms)."
+                ),
+                _ => format!(
+                    "Invalid trim range (start {start_ms} ms) is outside the video duration."
+                ),
+            };
+            (JobErrorCode::InvalidVideoTrimRange, message)
+        }
         ToolkitError::Io(io_err) => {
             let message = match io_err.kind() {
                 std::io::ErrorKind::NotFound => "The source file could not be found.".to_string(),
@@ -713,6 +1072,7 @@ enum QueuedPayload {
     Document(JobRequest),
     Image(ImageJobRequest),
     Audio(AudioJobRequest),
+    Video(VideoJobRequest),
 }
 
 impl QueuedPayload {
@@ -721,6 +1081,7 @@ impl QueuedPayload {
             QueuedPayload::Document(req) => &req.job_id,
             QueuedPayload::Image(req) => &req.job_id,
             QueuedPayload::Audio(req) => &req.job_id,
+            QueuedPayload::Video(req) => &req.job_id,
         }
     }
 
@@ -729,7 +1090,12 @@ impl QueuedPayload {
             QueuedPayload::Document(req) => req.job_id = job_id,
             QueuedPayload::Image(req) => req.job_id = job_id,
             QueuedPayload::Audio(req) => req.job_id = job_id,
+            QueuedPayload::Video(req) => req.job_id = job_id,
         }
+    }
+
+    fn is_video(&self) -> bool {
+        matches!(self, QueuedPayload::Video(_))
     }
 }
 
@@ -742,6 +1108,7 @@ struct QueuedJob {
 struct QueueInner {
     pending: VecDeque<QueuedJob>,
     active_tokens: HashMap<String, CancellationToken>,
+    active_video_jobs: usize,
     shutdown: bool,
 }
 
@@ -752,6 +1119,7 @@ struct SchedulerState {
     doc_registry: Arc<ConverterRegistry>,
     image_registry: Arc<ImageConverterRegistry>,
     audio_registry: Arc<AudioConverterRegistry>,
+    video_registry: Arc<VideoConverterRegistry>,
     staging_root: PathBuf,
     profile: PlatformResourceProfile,
 }
@@ -766,6 +1134,19 @@ impl Drop for ActiveTokenGuard<'_> {
         if let Ok(mut guard) = self.state.queue.lock() {
             guard.active_tokens.remove(&self.job_id);
         }
+    }
+}
+
+struct ActiveVideoSlotGuard<'a> {
+    state: &'a SchedulerState,
+}
+
+impl Drop for ActiveVideoSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.queue.lock() {
+            guard.active_video_jobs = guard.active_video_jobs.saturating_sub(1);
+        }
+        self.state.condvar.notify_all();
     }
 }
 
@@ -827,10 +1208,29 @@ impl JobScheduler {
         profile: PlatformResourceProfile,
         staging_root: PathBuf,
     ) -> Self {
+        Self::with_domain_registries(
+            doc_registry,
+            image_registry,
+            audio_registry,
+            Arc::new(VideoConverterRegistry::with_builtin_engines()),
+            profile,
+            staging_root,
+        )
+    }
+
+    pub fn with_domain_registries(
+        doc_registry: Arc<ConverterRegistry>,
+        image_registry: Arc<ImageConverterRegistry>,
+        audio_registry: Arc<AudioConverterRegistry>,
+        video_registry: Arc<VideoConverterRegistry>,
+        profile: PlatformResourceProfile,
+        staging_root: PathBuf,
+    ) -> Self {
         let state = Arc::new(SchedulerState {
             queue: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
                 active_tokens: HashMap::new(),
+                active_video_jobs: 0,
                 shutdown: false,
             }),
             condvar: Condvar::new(),
@@ -838,6 +1238,7 @@ impl JobScheduler {
             doc_registry,
             image_registry,
             audio_registry,
+            video_registry,
             staging_root,
             profile,
         });
@@ -891,6 +1292,14 @@ impl JobScheduler {
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
         let payloads = requests.into_iter().map(QueuedPayload::Audio).collect();
+        self.submit_payloads(payloads, on_event)
+    }
+
+    pub fn submit_video_batch<F>(&self, requests: Vec<VideoJobRequest>, on_event: F) -> Vec<String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let payloads = requests.into_iter().map(QueuedPayload::Video).collect();
         self.submit_payloads(payloads, on_event)
     }
 
@@ -1078,39 +1487,60 @@ impl Drop for JobScheduler {
     }
 }
 
+fn next_runnable_job_index(guard: &QueueInner, max_video_jobs: usize) -> Option<usize> {
+    if guard.active_video_jobs < max_video_jobs {
+        (!guard.pending.is_empty()).then_some(0)
+    } else {
+        guard.pending.iter().position(|job| !job.payload.is_video())
+    }
+}
+
 fn worker_loop(state: Arc<SchedulerState>) {
+    let max_video_jobs = state.profile.max_concurrent_video_jobs();
     loop {
-        let job = {
+        let next = {
             let mut guard = state
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while guard.pending.is_empty() && !guard.shutdown {
+            loop {
+                if let Some(pos) = next_runnable_job_index(&guard, max_video_jobs) {
+                    if let Some(job) = guard.pending.remove(pos) {
+                        let is_video = job.payload.is_video();
+                        if is_video {
+                            guard.active_video_jobs += 1;
+                        }
+                        break Some((job, is_video));
+                    }
+                }
+                if guard.shutdown && (guard.pending.is_empty() || guard.active_video_jobs == 0) {
+                    break None;
+                }
                 guard = state
                     .condvar
                     .wait(guard)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-            if guard.shutdown && guard.pending.is_empty() {
-                return;
-            }
-            guard.pending.pop_front()
         };
 
-        if let Some(job) = job {
-            execute_job(&state, job);
+        match next {
+            Some((job, acquired_video_slot)) => execute_job(&state, job, acquired_video_slot),
+            None => return,
         }
     }
 }
 
-fn execute_job(state: &SchedulerState, job: QueuedJob) {
+fn execute_job(state: &SchedulerState, job: QueuedJob, acquired_video_slot: bool) {
     let job_id = job.payload.job_id().to_string();
-    let _active_guard = ActiveTokenGuard {
+    let active_guard = ActiveTokenGuard {
         state,
         job_id: job_id.clone(),
     };
+    let video_slot = acquired_video_slot.then(|| ActiveVideoSlotGuard { state });
 
     if job.cancel.is_canceled() {
+        drop(active_guard);
+        drop(video_slot);
         (job.on_event)(JobProgressEvent::Canceled { job_id });
         return;
     }
@@ -1121,7 +1551,11 @@ fn execute_job(state: &SchedulerState, job: QueuedJob) {
         }
         QueuedPayload::Image(req) => run_image_job_inner(state, req, &job.cancel, &job.on_event),
         QueuedPayload::Audio(req) => run_audio_job_inner(state, req, &job.cancel, &job.on_event),
+        QueuedPayload::Video(req) => run_video_job_inner(state, req, &job.cancel, &job.on_event),
     };
+
+    drop(active_guard);
+    drop(video_slot);
 
     match result {
         Ok((output_path, output_size)) => {
@@ -1366,6 +1800,94 @@ fn run_audio_job_inner(
         let file = File::create(&staged_output_path)?;
         let mut writer = BufWriter::with_capacity(state.profile.io_buffer_bytes(), file);
         state.audio_registry.convert_with_progress(
+            source_format,
+            req.target_format,
+            reader,
+            &mut writer,
+            &ctx,
+            |percent, stage| {
+                if !cancel.is_canceled() {
+                    on_event(JobProgressEvent::Running {
+                        job_id: job_id.clone(),
+                        percent,
+                        stage: stage.to_string(),
+                    });
+                }
+            },
+        )?;
+        writer.flush()?;
+    }
+
+    cancel.check()?;
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 96,
+        stage: "Saving output file…".to_string(),
+    });
+
+    commit_output_atomically(
+        state,
+        &staged_output_path,
+        &req.input,
+        req.output_dir.as_deref(),
+        req.target_format.primary_extension(),
+        cancel,
+    )
+}
+
+fn run_video_job_inner(
+    state: &SchedulerState,
+    req: &VideoJobRequest,
+    cancel: &CancellationToken,
+    on_event: &ProgressCallback,
+) -> ToolkitResult<(PathBuf, u64)> {
+    let job_id = &req.job_id;
+
+    cancel.check()?;
+    let staging_dir = TempJobDir::in_root(&state.staging_root, job_id)?;
+
+    on_event(JobProgressEvent::Running {
+        job_id: job_id.clone(),
+        percent: 2,
+        stage: "Preparing video…".to_string(),
+    });
+
+    let mut reader = req.input.open_video_source()?;
+    cancel.check()?;
+
+    let source_format = match req.source_format {
+        Some(fmt) => fmt,
+        None => {
+            let detected = detect_video_format(&mut reader, Some(req.input.display_name()))
+                .ok_or(ToolkitError::UnsupportedVideoFormat)?;
+            reader.seek(SeekFrom::Start(0))?;
+            detected
+        }
+    };
+
+    if !req.target_format.is_output_supported() || source_format == req.target_format {
+        return Err(ToolkitError::UnsupportedVideoConversion {
+            source_format,
+            target_format: req.target_format,
+        });
+    }
+
+    // Validate before normalizing because normalized() silently drops invalid trims.
+    req.options.validate()?;
+    let normalized_options = req.options.normalized();
+    let limits = state.profile.video_safety_limits();
+    let staged_output_path = staging_dir.file_path("converted.out");
+    let ctx = VideoConversionContext {
+        options: &normalized_options,
+        limits: &limits,
+        cancel,
+        staging_dir: &staging_dir,
+    };
+
+    {
+        let file = File::create(&staged_output_path)?;
+        let mut writer = BufWriter::with_capacity(state.profile.io_buffer_bytes(), file);
+        state.video_registry.convert_with_progress(
             source_format,
             req.target_format,
             reader,

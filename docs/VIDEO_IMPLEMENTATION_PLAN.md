@@ -31,7 +31,7 @@
 | **Phase 3** | Legacy & Broadcast Rescue Containers (`AVI` Two-Way + `TS` & `FLV` Rescue Demuxers) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 4** | Bounded $O(1)$-Memory Video Frame Transform Pipeline & Core Transcoding Codecs (`H.264`, `MJPEG`, `HEVC` Rescue) | `crates/toolkit-core` | `[x] Completed` |
 | **Phase 5** | Open Web Codecs (`VP9`, `VP8`, `AV1`) & Two-Way Animated `GIF` Engine (`Video ↔ GIF`) — Completing All 48 Pairs | `crates/toolkit-core` | `[x] Completed` |
-| **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[ ] Pending` |
+| **Phase 6** | Unified 4-Domain `JobScheduler` (`Documents` + `Images` + `Audio` + `Video`) & Zero-Byte Video Tauri IPC | `toolkit-core` + `src-tauri` | `[x] Completed` |
 | **Phase 7** | Sidebar Activation, 4-Tab Queue Isolation & Video Converter Workspace UI | `src/` (React + TS) | `[ ] Pending` |
 | **Phase 8** | End-to-End Stress Hardening, Panic Audit, `README.md` Update & `v0.4.0` Production Windows Build | Full Workspace & CI | `[ ] Pending` |
 
@@ -370,13 +370,13 @@ Add pure-Rust **`VP9`** (two-way decode + encode for `WEBM` and `MKV`), **`VP8`*
 Connect `VideoConverterRegistry` (all `9` formats, `48` pairs) to `toolkit-core::jobs::JobScheduler` with bounded video concurrency throttling and expose Zero-Byte Tauri v2 video IPC commands in `src-tauri`, sharing one worker pool, one `TempJobDir` staging lifecycle, and one `reserved_outputs` collision table across `Documents`, `Images`, `Audio`, and `Video` without altering any existing IPC contracts.
 
 ### Implementation Tasks
-- [ ] **Extend `InputSource` & `PlatformResourceProfile` (`crates/toolkit-core/src/io/mod.rs` & `jobs/mod.rs`):**
+- [x] **Extend `InputSource` & `PlatformResourceProfile` (`crates/toolkit-core/src/io/mod.rs` & `jobs/mod.rs`):**
   - Add `InputSource::open_video_source(&self) -> ToolkitResult<Box<dyn VideoMediaSource>>` in `io/mod.rs` (preserving `open_seekable` and `open_audio_source` unchanged).
   - Extend `PlatformResourceProfile` with `#[serde(default)] video_safety_limits: VideoSafetyLimits` and `max_concurrent_video_jobs: usize`:
     - **Desktop:** `max_concurrent_video_jobs = (logical_cpus / 2).clamp(1, 4)` (preventing 16 simultaneous software video encoders from thrashing RAM/cache while allowing remaining workers to drain Document/Image/Audio jobs!).
     - **Mobile (`android`/`ios`):** `max_concurrent_video_jobs = 1` (protecting against Android LMKD termination).
     - Keep `PlatformResourceProfile::custom(max_concurrent_jobs, io_buffer_bytes)` 100% backward-compatible (defaulting `max_concurrent_video_jobs` to `max_concurrent_jobs.clamp(1, 4)` on desktop / `1` on mobile, plus builder setters `with_video_safety_limits` and `with_max_concurrent_video_jobs`).
-- [ ] **Extend `toolkit-core::jobs` for 4-Domain Unified Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
+- [x] **Extend `toolkit-core::jobs` for 4-Domain Unified Scheduling (`crates/toolkit-core/src/jobs/mod.rs`):**
   - Add `VideoFileInspection` (`#[serde(rename_all = "camelCase")]`: `path`, `name`, `parent_dir`, `size_bytes`, `detected_format: Option<VideoFormat>`, `source_role: Option<FormatRole>`, `default_target: Option<VideoFormat>`, `width: Option<u32>`, `height: Option<u32>`, `duration_ms: Option<u64>`, `fps: Option<f64>`, `frame_count: Option<u64>`, `video_codec: Option<String>`, `audio_codec: Option<String>`, `has_audio_track: bool`, `supported: bool`, `is_directory: bool`, `error: Option<String>`) and `inspect_local_video_path` / `inspect_local_video_paths`:
     - Single `File::open` running `detect_video_format` + `probe_video_header` (`< 3 ms`, zero frame decode).
     - If a dropped container (`.m4a`, audio-only `.mp4`, `.mka`, audio-only `.webm`) has `has_video_track == false`, return `supported: false` with actionable `error: Some("This media file contains no video track. Use the Audio tab to convert it.")` right at inspection time!
@@ -386,7 +386,7 @@ Connect `VideoConverterRegistry` (all `9` formats, `48` pairs) to `toolkit-core:
     - Keep `new()`, `with_staging_root()`, `with_registries(...)`, and `with_all_registries(...)` backward-compatible (defaulting `VideoConverterRegistry::with_builtin_engines()`), and add `with_four_registries(...)` (or `with_domain_registries(...)`) + `submit_video_batch(...)`.
     - In the worker dequeue loop, track `active_video_jobs`: when `active_video_jobs >= profile.max_concurrent_video_jobs()`, skip queued `Video` entries in favor of runnable `Document`/`Image`/`Audio` entries (waiting on `Condvar` only if no non-video entries are queued), ensuring zero starvation and zero deadlocks!
     - Flush and drop `BufWriter<File>` on the staged output before calling `commit_output_atomically` (preventing Windows file-handle lock errors).
-- [ ] **Expose Zero-Byte Video Tauri v2 Commands (`src-tauri/src/lib.rs`):**
+- [x] **Expose Zero-Byte Video Tauri v2 Commands (`src-tauri/src/lib.rs`):**
   - Keep all 13 existing Document, Image, and Audio Tauri commands 100% intact with identical JSON schemas.
   - Wire `VideoConverterRegistry::with_builtin_engines()` into `AppState`'s `JobScheduler` in `.setup(...)` with zero startup I/O overhead.
   - Register new commands in `tauri::generate_handler![...]`:

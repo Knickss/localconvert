@@ -13,21 +13,24 @@ use toolkit_core::engines::{
     AudioConversionContext, AudioConversionOptions, AudioConverterRegistry, AudioDecodeStream,
     AudioDecoder, AudioEncodeSpec, AudioEncodeStream, AudioEncoder, AudioMediaSource,
     AudioSafetyLimits, AudioStreamInfo, AudioTags, ConversionContext, ConversionOptions,
-    ConverterRegistry, DecodedImage, DocumentReader, DocumentWriter, ImageConversionContext,
-    ImageConversionOptions, ImageConverterRegistry, ImageReader, ImageResizeSpec,
-    ImageSafetyLimits, ImageWriter, PcmChunk, ReadSeek,
+    ConverterRegistry, DecodedImage, DirectVideoEngine, DocumentReader, DocumentWriter,
+    ImageConversionContext, ImageConversionOptions, ImageConverterRegistry, ImageReader,
+    ImageResizeSpec, ImageSafetyLimits, ImageWriter, PcmChunk, ReadSeek, VideoConversionContext,
+    VideoConversionOptions, VideoConverterRegistry, VideoMediaSource, VideoSafetyLimits,
+    VideoTrimRange,
 };
 use toolkit_core::error::{ToolkitError, ToolkitResult};
 use toolkit_core::formats::{
     detect_audio_format_from_bytes, detect_format_from_bytes, detect_image_format_from_bytes,
-    probe_image_header_from_bytes, AudioFormat, DocFormat, FormatRole, ImageFormat,
+    detect_video_format_from_bytes, probe_image_header_from_bytes, AudioFormat, DocFormat,
+    EngineTier, FormatRole, ImageFormat, VideoFormat,
 };
 use toolkit_core::io::{InputSource, TempJobDir};
 use toolkit_core::ir::{Block, DocumentIR, DocumentMeta, Inline};
 use toolkit_core::jobs::{
     classify_error, inspect_local_audio_paths, inspect_local_image_paths, inspect_local_paths,
-    AudioJobRequest, ImageJobRequest, JobErrorCode, JobProgressEvent, JobRequest, JobScheduler,
-    PlatformResourceProfile,
+    inspect_local_video_paths, AudioJobRequest, ImageJobRequest, JobErrorCode, JobProgressEvent,
+    JobRequest, JobScheduler, PlatformResourceProfile, VideoJobRequest,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -2647,6 +2650,1220 @@ fn scheduler_classifies_audio_errors_and_enforces_profile_safety_limits() {
     });
     assert_eq!(dur_code, JobErrorCode::AudioDurationTooLong);
     assert!(dur_msg.contains("12 hours"));
+
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Iteration 4 Phase 6: Unified 4-Domain (Doc + Image + Audio + Video) Tests
+// ---------------------------------------------------------------------------
+
+fn build_animated_gif_bytes(width: u16, height: u16, frame_count: usize, delay_cs: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, width, height, &[]).expect("create gif encoder");
+        encoder
+            .set_repeat(gif::Repeat::Infinite)
+            .expect("set gif repeat");
+        for i in 0..frame_count {
+            let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+            let r = ((i * 80) % 255) as u8;
+            let g = ((255usize.saturating_sub(i * 60)) % 255) as u8;
+            let b = 140u8;
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                px[3] = 255;
+            }
+            let mut frame = gif::Frame::from_rgba(width, height, &mut rgba);
+            frame.delay = delay_cs;
+            encoder.write_frame(&frame).expect("write gif frame");
+        }
+    }
+    out
+}
+
+fn build_audio_only_webm_bytes() -> Vec<u8> {
+    // EBML Header (DocType = "webm") + Segment -> Tracks -> TrackEntry (TrackType=2, A_OPUS)
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x87]);
+    out.extend_from_slice(&[0x42, 0x82, 0x84]);
+    out.extend_from_slice(b"webm");
+
+    let mut track_entry = Vec::new();
+    track_entry.extend_from_slice(&[0xD7, 0x81, 0x01]); // TrackNumber = 1
+    track_entry.extend_from_slice(&[0x83, 0x81, 0x02]); // TrackType = 2 (audio)
+    track_entry.extend_from_slice(&[0x86, 0x86]); // CodecID len 6
+    track_entry.extend_from_slice(b"A_OPUS");
+
+    let mut tracks = Vec::new();
+    tracks.push(0xAE);
+    tracks.push(0x80 | (track_entry.len() as u8));
+    tracks.extend_from_slice(&track_entry);
+
+    let seg_payload_len = 4 + 1 + tracks.len();
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | (seg_payload_len as u8)]);
+    out.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B, 0x80 | (tracks.len() as u8)]);
+    out.extend_from_slice(&tracks);
+    out
+}
+
+fn build_audio_only_m4a_bytes() -> Vec<u8> {
+    let wav = build_wav_sine_bytes(44_100, 1, 8_820, 440.0);
+    let staging = TempJobDir::new("phase6-m4a-fixture").expect("create m4a staging");
+    let options = AudioConversionOptions::default();
+    let limits = AudioSafetyLimits::desktop();
+    let cancel = toolkit_core::engines::CancellationToken::new();
+    let ctx = AudioConversionContext {
+        options: &options,
+        limits: &limits,
+        cancel: &cancel,
+        staging_dir: &staging,
+    };
+    let mut out = Vec::new();
+    AudioConverterRegistry::with_builtin_engines()
+        .convert(
+            AudioFormat::Wav,
+            AudioFormat::M4a,
+            Box::new(Cursor::new(wav)),
+            &mut out,
+            &ctx,
+        )
+        .expect("encode m4a fixture");
+    out
+}
+
+fn build_audio_only_mp4_bytes(m4a_bytes: &[u8]) -> Vec<u8> {
+    let mut out = m4a_bytes.to_vec();
+    let ftyp_end = if out.len() >= 8 {
+        (u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize).min(out.len())
+    } else {
+        out.len()
+    };
+    let mut idx = 8;
+    while idx + 4 <= ftyp_end {
+        if &out[idx..idx + 4] == b"M4A " {
+            out[idx..idx + 4].copy_from_slice(b"isom");
+        }
+        idx += 4;
+    }
+    out
+}
+
+fn build_video_fixture_from_gif(
+    gif_bytes: &[u8],
+    target: VideoFormat,
+    registry: &VideoConverterRegistry,
+) -> Vec<u8> {
+    let staging = TempJobDir::new("phase6-video-fixture").expect("create video fixture staging");
+    let options = VideoConversionOptions::default();
+    let limits = VideoSafetyLimits::desktop();
+    let cancel = toolkit_core::engines::CancellationToken::new();
+    let ctx = VideoConversionContext {
+        options: &options,
+        limits: &limits,
+        cancel: &cancel,
+        staging_dir: &staging,
+    };
+    let mut out = Vec::new();
+    registry
+        .convert(
+            VideoFormat::Gif,
+            target,
+            Box::new(Cursor::new(gif_bytes.to_vec())),
+            &mut out,
+            &ctx,
+        )
+        .expect("convert gif fixture to video container");
+    out
+}
+
+fn build_video_request(
+    job_id: &str,
+    source_path: &Path,
+    source_format: Option<VideoFormat>,
+    target_format: VideoFormat,
+    output_dir: Option<&Path>,
+    options: VideoConversionOptions,
+) -> VideoJobRequest {
+    VideoJobRequest {
+        job_id: job_id.to_string(),
+        input: InputSource::from_path(source_path),
+        source_format,
+        target_format,
+        output_dir: output_dir.map(Path::to_path_buf),
+        options,
+    }
+}
+
+struct GatedAudioDecoder {
+    started: Arc<(Mutex<usize>, Condvar)>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl AudioDecoder for GatedAudioDecoder {
+    fn format(&self) -> AudioFormat {
+        AudioFormat::Wav
+    }
+
+    fn open(
+        &self,
+        _input: Box<dyn AudioMediaSource>,
+        ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock audio gate started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        {
+            let (lock, condvar) = &*self.gate;
+            let mut open = lock.lock().expect("lock audio gate");
+            while !*open {
+                ctx.cancel.check()?;
+                let (next, _) = condvar
+                    .wait_timeout(open, Duration::from_millis(25))
+                    .expect("wait audio gate");
+                open = next;
+            }
+        }
+        Ok(Box::new(StubAudioDecodeStream {
+            info: AudioStreamInfo {
+                source_format: AudioFormat::Wav,
+                sample_rate_hz: 44_100,
+                channels: 2,
+                total_frames: Some(256),
+                bits_per_sample: Some(16),
+            },
+            tags: AudioTags::default(),
+            emitted: false,
+        }))
+    }
+}
+
+struct TrackingGatedVideoEngine {
+    started: Arc<(Mutex<usize>, Condvar)>,
+    current_active: Arc<Mutex<usize>>,
+    peak_active: Arc<Mutex<usize>>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct ActiveCounterGuard {
+    current_active: Arc<Mutex<usize>>,
+}
+
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cur) = self.current_active.lock() {
+            *cur = cur.saturating_sub(1);
+        }
+    }
+}
+
+impl DirectVideoEngine for TrackingGatedVideoEngine {
+    fn name(&self) -> &str {
+        "tracking-gated-video"
+    }
+
+    fn tier(&self) -> EngineTier {
+        EngineTier::Embedded
+    }
+
+    fn supports(&self, source: VideoFormat, target: VideoFormat) -> bool {
+        source == VideoFormat::Mp4 && target == VideoFormat::Webm
+    }
+
+    fn convert(
+        &self,
+        _source: VideoFormat,
+        _target: VideoFormat,
+        _input: Box<dyn VideoMediaSource>,
+        output: &mut dyn Write,
+        ctx: &VideoConversionContext<'_>,
+        on_progress: &mut dyn FnMut(u8, &str),
+    ) -> ToolkitResult<()> {
+        {
+            let mut cur = self.current_active.lock().expect("lock current video");
+            *cur += 1;
+            let mut peak = self.peak_active.lock().expect("lock peak video");
+            if *cur > *peak {
+                *peak = *cur;
+            }
+        }
+        let _guard = ActiveCounterGuard {
+            current_active: Arc::clone(&self.current_active),
+        };
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock video started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        on_progress(25, "Transcoding video…");
+        {
+            let (lock, condvar) = &*self.gate;
+            let mut open = lock.lock().expect("lock video gate");
+            while !*open {
+                ctx.cancel.check()?;
+                let (next, _) = condvar
+                    .wait_timeout(open, Duration::from_millis(25))
+                    .expect("wait video gate");
+                open = next;
+            }
+        }
+        output.write_all(b"stub-webm")?;
+        on_progress(95, "Finalizing output…");
+        Ok(())
+    }
+}
+
+struct SlowCancellableVideoEngine {
+    started: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl DirectVideoEngine for SlowCancellableVideoEngine {
+    fn name(&self) -> &str {
+        "slow-cancellable-video"
+    }
+
+    fn tier(&self) -> EngineTier {
+        EngineTier::Embedded
+    }
+
+    fn supports(&self, source: VideoFormat, target: VideoFormat) -> bool {
+        source == VideoFormat::Mp4 && target == VideoFormat::Webm
+    }
+
+    fn convert(
+        &self,
+        _source: VideoFormat,
+        _target: VideoFormat,
+        _input: Box<dyn VideoMediaSource>,
+        output: &mut dyn Write,
+        ctx: &VideoConversionContext<'_>,
+        on_progress: &mut dyn FnMut(u8, &str),
+    ) -> ToolkitResult<()> {
+        {
+            let (lock, condvar) = &*self.started;
+            let mut count = lock.lock().expect("lock slow video started");
+            *count += 1;
+            condvar.notify_all();
+        }
+        fs::write(ctx.staging_dir.file_path("partial-vid.work"), b"working")?;
+        on_progress(30, "Encoding video…");
+        for _ in 0..400 {
+            ctx.cancel.check()?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        output.write_all(b"stub-webm")?;
+        Ok(())
+    }
+}
+
+struct FastPassThroughDocReader;
+
+impl DocumentReader for FastPassThroughDocReader {
+    fn format(&self) -> DocFormat {
+        DocFormat::Txt
+    }
+
+    fn read(
+        &self,
+        input: &mut dyn ReadSeek,
+        _ctx: &ConversionContext<'_>,
+    ) -> ToolkitResult<DocumentIR> {
+        let mut text = String::new();
+        input.read_to_string(&mut text)?;
+        Ok(DocumentIR {
+            meta: DocumentMeta::default(),
+            blocks: vec![Block::Paragraph(vec![Inline::plain(text)])],
+        })
+    }
+}
+
+struct FastStubImageReader;
+
+impl ImageReader for FastStubImageReader {
+    fn format(&self) -> ImageFormat {
+        ImageFormat::Png
+    }
+
+    fn read(
+        &self,
+        _input: &mut dyn ReadSeek,
+        _ctx: &ImageConversionContext<'_>,
+    ) -> ToolkitResult<DecodedImage> {
+        Ok(DecodedImage::new(
+            image::DynamicImage::new_rgba8(2, 2),
+            ImageFormat::Png,
+        ))
+    }
+}
+
+struct FastStubAudioDecoder;
+
+impl AudioDecoder for FastStubAudioDecoder {
+    fn format(&self) -> AudioFormat {
+        AudioFormat::Wav
+    }
+
+    fn open(
+        &self,
+        _input: Box<dyn AudioMediaSource>,
+        _ctx: &AudioConversionContext<'_>,
+    ) -> ToolkitResult<Box<dyn AudioDecodeStream>> {
+        Ok(Box::new(StubAudioDecodeStream {
+            info: AudioStreamInfo {
+                source_format: AudioFormat::Wav,
+                sample_rate_hz: 44_100,
+                channels: 2,
+                total_frames: Some(256),
+                bits_per_sample: Some(16),
+            },
+            tags: AudioTags::default(),
+            emitted: false,
+        }))
+    }
+}
+
+#[test]
+fn resource_profile_exposes_platform_video_limits_and_concurrency_cap() {
+    let desktop = PlatformResourceProfile::desktop();
+    assert_eq!(desktop.video_safety_limits(), VideoSafetyLimits::desktop());
+    assert!((1..=4).contains(&desktop.max_concurrent_video_jobs()));
+    assert!(desktop.max_concurrent_video_jobs() <= desktop.max_concurrent_jobs());
+
+    let mobile = PlatformResourceProfile::mobile();
+    assert_eq!(mobile.video_safety_limits(), VideoSafetyLimits::mobile());
+    assert_eq!(mobile.max_concurrent_video_jobs(), 1);
+
+    let custom_limits = VideoSafetyLimits {
+        max_dimension: 1280,
+        max_pixels: 921_600,
+        max_duration_secs: 120,
+        max_gif_frames: 60,
+        max_default_gif_width: 480,
+    };
+    let clamped_low = PlatformResourceProfile::custom(3, 32 * 1024)
+        .with_video_safety_limits(custom_limits)
+        .with_max_concurrent_video_jobs(0);
+    assert_eq!(clamped_low.video_safety_limits(), custom_limits);
+    assert_eq!(clamped_low.max_concurrent_video_jobs(), 1);
+
+    let clamped_high =
+        PlatformResourceProfile::custom(2, 32 * 1024).with_max_concurrent_video_jobs(99);
+    assert_eq!(clamped_high.max_concurrent_video_jobs(), 2);
+
+    let default_custom = PlatformResourceProfile::custom(8, 32 * 1024);
+    assert_eq!(default_custom.max_concurrent_video_jobs(), 4);
+}
+
+#[test]
+fn inspect_local_video_paths_probes_metadata_and_rejects_audio_only_containers() {
+    let work = TestDir::new("inspect-video");
+
+    let renamed_mp4 = work.path().join("disguised.bin");
+    fs::write(&renamed_mp4, build_mp4_video_with_aac_bytes(44_100, 2, 22_050))
+        .expect("write disguised mp4");
+
+    let anim_gif = work.path().join("clip.gif");
+    fs::write(&anim_gif, build_animated_gif_bytes(32, 24, 3, 10)).expect("write gif");
+
+    let m4a_bytes = build_audio_only_m4a_bytes();
+    let m4a_path = work.path().join("podcast.m4a");
+    fs::write(&m4a_path, &m4a_bytes).expect("write m4a");
+
+    let audio_only_mp4 = work.path().join("audio_only.mp4");
+    fs::write(&audio_only_mp4, build_audio_only_mp4_bytes(&m4a_bytes))
+        .expect("write audio-only mp4");
+
+    let audio_only_webm = work.path().join("voice.webm");
+    fs::write(&audio_only_webm, build_audio_only_webm_bytes()).expect("write audio-only webm");
+
+    let text_file = work.path().join("notes.txt");
+    fs::write(&text_file, b"Git commit notes, not a transport stream").expect("write txt");
+
+    let folder = work.path().join("subdir");
+    fs::create_dir_all(&folder).expect("create dir");
+
+    let missing = work.path().join("missing.mp4");
+
+    let results = inspect_local_video_paths(&[
+        renamed_mp4.to_string_lossy().into_owned(),
+        anim_gif.to_string_lossy().into_owned(),
+        m4a_path.to_string_lossy().into_owned(),
+        audio_only_mp4.to_string_lossy().into_owned(),
+        audio_only_webm.to_string_lossy().into_owned(),
+        text_file.to_string_lossy().into_owned(),
+        folder.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(results.len(), 8);
+
+    // Renamed H.264 + AAC MP4
+    assert!(results[0].supported);
+    assert_eq!(results[0].detected_format, Some(VideoFormat::Mp4));
+    assert_eq!(results[0].source_role, Some(FormatRole::TwoWay));
+    assert_eq!(results[0].default_target, Some(VideoFormat::Webm));
+    assert_eq!(results[0].width, Some(16));
+    assert_eq!(results[0].height, Some(16));
+    assert_eq!(results[0].duration_ms, Some(500));
+    assert_eq!(results[0].fps, Some(30.0));
+    assert_eq!(results[0].video_codec.as_deref(), Some("H.264"));
+    assert_eq!(results[0].audio_codec.as_deref(), Some("AAC"));
+    assert!(results[0].has_audio_track);
+    assert_eq!(results[0].error, None);
+
+    // Animated GIF
+    assert!(results[1].supported);
+    assert_eq!(results[1].detected_format, Some(VideoFormat::Gif));
+    assert_eq!(results[1].default_target, Some(VideoFormat::Mp4));
+    assert_eq!(results[1].width, Some(32));
+    assert_eq!(results[1].height, Some(24));
+    assert_eq!(results[1].frame_count, Some(3));
+    assert_eq!(results[1].duration_ms, Some(300));
+    assert_eq!(results[1].fps, Some(10.0));
+    assert!(!results[1].has_audio_track);
+    assert_eq!(results[1].error, None);
+
+    // Audio-only M4A, audio-only MP4, and audio-only WEBM all return actionable hint
+    for idx in [2usize, 3, 4] {
+        assert!(!results[idx].supported, "expected index {idx} rejected");
+        assert!(results[idx].has_audio_track, "expected has_audio_track for index {idx}");
+        let msg = results[idx].error.as_deref().unwrap_or("");
+        assert!(
+            msg.to_ascii_lowercase().contains("no video track") && msg.contains("Audio tab"),
+            "unexpected error for index {idx}: {msg}"
+        );
+    }
+    assert_eq!(results[4].detected_format, Some(VideoFormat::Webm));
+    assert_eq!(results[4].audio_codec.as_deref(), Some("Opus"));
+
+    // Plain text, folder, missing file
+    assert!(!results[5].supported);
+    assert!(!results[5].is_directory);
+    assert_eq!(results[5].detected_format, None);
+    assert!(!results[5].has_audio_track);
+    assert!(results[5].error.is_some());
+
+    assert!(!results[6].supported);
+    assert!(results[6].is_directory);
+    assert_eq!(results[6].size_bytes, None);
+    assert!(results[6].error.is_some());
+
+    assert!(!results[7].supported);
+    assert!(!results[7].is_directory);
+    assert_eq!(results[7].size_bytes, None);
+    assert!(results[7].error.is_some());
+}
+
+#[test]
+fn scheduler_runs_four_domain_batches_and_disambiguates_cross_tab_collisions() {
+    let work = TestDir::new("mixed-4-domain");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let video_registry = Arc::new(VideoConverterRegistry::with_builtin_engines());
+    let gif_bytes = build_animated_gif_bytes(16, 16, 2, 10);
+    let mp4_bytes = build_video_fixture_from_gif(&gif_bytes, VideoFormat::Mp4, &video_registry);
+    let mkv_bytes = build_video_fixture_from_gif(&gif_bytes, VideoFormat::Mkv, &video_registry);
+    let mov_bytes = build_video_fixture_from_gif(&gif_bytes, VideoFormat::Mov, &video_registry);
+
+    let md_path = work.path().join("notes.md");
+    let md_bytes = b"# Four-Domain Queue\n\nAll domains share one scheduler.\n";
+    fs::write(&md_path, md_bytes).expect("write md");
+
+    let png_path = work.path().join("clip.png");
+    let png_bytes = build_png_bytes(16, 16);
+    fs::write(&png_path, &png_bytes).expect("write png");
+
+    let wav_path = work.path().join("tone.wav");
+    let wav_bytes = build_wav_sine_bytes(44_100, 1, 8_820, 440.0);
+    fs::write(&wav_path, &wav_bytes).expect("write wav");
+
+    let clip_mp4_path = work.path().join("clip.mp4");
+    fs::write(&clip_mp4_path, &mp4_bytes).expect("write clip.mp4");
+
+    let demo_mkv_path = work.path().join("demo.mkv");
+    fs::write(&demo_mkv_path, &mkv_bytes).expect("write demo.mkv");
+
+    let demo_mov_path = work.path().join("demo.mov");
+    fs::write(&demo_mov_path, &mov_bytes).expect("write demo.mov");
+
+    let mystery_path = work.path().join("mystery.bin");
+    fs::write(&mystery_path, &gif_bytes).expect("write mystery.bin");
+
+    let scheduler = JobScheduler::with_domain_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        Arc::new(AudioConverterRegistry::with_builtin_engines()),
+        video_registry,
+        PlatformResourceProfile::custom(4, 64 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, doc_cb) = make_event_collector();
+    let make_cb = || {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    let doc_ids = scheduler.submit_batch(
+        vec![build_request(
+            "doc-notes",
+            &md_path,
+            Some(DocFormat::Md),
+            DocFormat::Txt,
+            Some(&output_dir),
+        )],
+        doc_cb,
+    );
+    let img_ids = scheduler.submit_image_batch(
+        vec![build_image_request(
+            "img-clip-gif",
+            &png_path,
+            Some(ImageFormat::Png),
+            ImageFormat::Gif,
+            Some(&output_dir),
+            ImageConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+    let aud_ids = scheduler.submit_audio_batch(
+        vec![build_audio_request(
+            "aud-tone-flac",
+            &wav_path,
+            Some(AudioFormat::Wav),
+            AudioFormat::Flac,
+            Some(&output_dir),
+            AudioConversionOptions::default(),
+        )],
+        make_cb(),
+    );
+    let vid_ids = scheduler.submit_video_batch(
+        vec![
+            build_video_request(
+                "vid-clip-gif",
+                &clip_mp4_path,
+                Some(VideoFormat::Mp4),
+                VideoFormat::Gif,
+                Some(&output_dir),
+                VideoConversionOptions::default(),
+            ),
+            build_video_request(
+                "vid-demo-mkv",
+                &demo_mkv_path,
+                Some(VideoFormat::Mkv),
+                VideoFormat::Mp4,
+                Some(&output_dir),
+                VideoConversionOptions::default(),
+            ),
+            build_video_request(
+                "vid-demo-mov",
+                &demo_mov_path,
+                Some(VideoFormat::Mov),
+                VideoFormat::Mp4,
+                Some(&output_dir),
+                VideoConversionOptions::default(),
+            ),
+            build_video_request(
+                "vid-auto-mystery",
+                &mystery_path,
+                None,
+                VideoFormat::Mp4,
+                Some(&output_dir),
+                VideoConversionOptions::default(),
+            ),
+        ],
+        make_cb(),
+    );
+
+    let all_ids: Vec<&String> = doc_ids
+        .iter()
+        .chain(img_ids.iter())
+        .chain(aud_ids.iter())
+        .chain(vid_ids.iter())
+        .collect();
+    assert_eq!(all_ids.len(), 7);
+
+    let captured = wait_for_terminal_events(&events, 7, Duration::from_secs(60));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for job_id in &all_ids {
+        let (output_path, output_size) = captured
+            .iter()
+            .find_map(|e| match e {
+                JobProgressEvent::Completed {
+                    job_id: id,
+                    output_path,
+                    output_size,
+                } if id == *job_id => Some((output_path, *output_size)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing Completed for {job_id}: {captured:?}"));
+        assert!(output_path.exists());
+        assert_eq!(fs::metadata(output_path).expect("meta").len(), output_size);
+        assert!(output_size > 0);
+    }
+
+    let mut demo_outputs: Vec<PathBuf> = captured
+        .iter()
+        .filter_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "vid-demo-mkv" || job_id == "vid-demo-mov" => Some(output_path.clone()),
+            _ => None,
+        })
+        .collect();
+    demo_outputs.sort();
+    assert_eq!(
+        demo_outputs,
+        vec![output_dir.join("demo (1).mp4"), output_dir.join("demo.mp4")]
+    );
+    for path in &demo_outputs {
+        let bytes = fs::read(path).expect("read demo mp4");
+        assert_eq!(
+            detect_video_format_from_bytes(&bytes, path.file_name().and_then(|s| s.to_str())),
+            Some(VideoFormat::Mp4)
+        );
+    }
+
+    // Cross-tab collision between Image (clip.png -> clip.gif) and Video (clip.mp4 -> clip.gif)
+    let mut clip_gifs: Vec<PathBuf> = captured
+        .iter()
+        .filter_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "img-clip-gif" || job_id == "vid-clip-gif" => Some(output_path.clone()),
+            _ => None,
+        })
+        .collect();
+    clip_gifs.sort();
+    assert_eq!(
+        clip_gifs,
+        vec![output_dir.join("clip (1).gif"), output_dir.join("clip.gif")]
+    );
+
+    let mystery_out = captured
+        .iter()
+        .find_map(|e| match e {
+            JobProgressEvent::Completed {
+                job_id,
+                output_path,
+                ..
+            } if job_id == "vid-auto-mystery" => Some(output_path.clone()),
+            _ => None,
+        })
+        .expect("mystery output");
+    assert_eq!(mystery_out, output_dir.join("mystery.mp4"));
+    let mystery_bytes = fs::read(&mystery_out).expect("read mystery.mp4");
+    assert_eq!(
+        detect_video_format_from_bytes(&mystery_bytes, None),
+        Some(VideoFormat::Mp4)
+    );
+
+    // Original inputs remain untouched.
+    assert_eq!(fs::read(&md_path).expect("read md"), md_bytes);
+    assert_eq!(fs::read(&png_path).expect("read png"), png_bytes);
+    assert_eq!(fs::read(&wav_path).expect("read wav"), wav_bytes);
+    assert_eq!(fs::read(&clip_mp4_path).expect("read clip.mp4"), mp4_bytes);
+    assert_eq!(fs::read(&demo_mkv_path).expect("read demo.mkv"), mkv_bytes);
+    assert_eq!(fs::read(&demo_mov_path).expect("read demo.mov"), mov_bytes);
+    assert_eq!(fs::read(&mystery_path).expect("read mystery.bin"), gif_bytes);
+
+    let leftover_tmps = fs::read_dir(&output_dir)
+        .expect("read out dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_enforces_max_concurrent_video_jobs_while_running_non_video_jobs() {
+    let work = TestDir::new("video-concurrency-cap");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let doc_path = work.path().join("note.txt");
+    let img_path = work.path().join("pic.png");
+    let aud_path = work.path().join("snd.wav");
+    let vid_1 = work.path().join("v1.mp4");
+    let vid_2 = work.path().join("v2.mp4");
+    let vid_3 = work.path().join("v3.mp4");
+    for (p, b) in [
+        (&doc_path, b"hello".as_slice()),
+        (&img_path, b"png".as_slice()),
+        (&aud_path, b"wav".as_slice()),
+        (&vid_1, b"v1".as_slice()),
+        (&vid_2, b"v2".as_slice()),
+        (&vid_3, b"v3".as_slice()),
+    ] {
+        fs::write(p, b).expect("write fixture");
+    }
+
+    let video_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let current_active = Arc::new(Mutex::new(0usize));
+    let peak_active = Arc::new(Mutex::new(0usize));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut doc_reg = ConverterRegistry::new();
+    doc_reg.register_reader(Arc::new(FastPassThroughDocReader));
+    doc_reg.register_writer(Arc::new(SimpleMdWriter)).expect("md writer");
+
+    let mut img_reg = ImageConverterRegistry::new();
+    img_reg.register_reader(Arc::new(FastStubImageReader));
+    img_reg
+        .register_writer(Arc::new(SimpleWebpStubWriter))
+        .expect("webp writer");
+
+    let mut aud_reg = AudioConverterRegistry::new();
+    aud_reg.register_decoder(Arc::new(FastStubAudioDecoder));
+    aud_reg
+        .register_encoder(Arc::new(SimpleFlacStubEncoder))
+        .expect("flac encoder");
+
+    let mut vid_reg = VideoConverterRegistry::new();
+    vid_reg.register_direct_engine(Arc::new(TrackingGatedVideoEngine {
+        started: Arc::clone(&video_started),
+        current_active: Arc::clone(&current_active),
+        peak_active: Arc::clone(&peak_active),
+        gate: Arc::clone(&gate),
+    }));
+
+    let profile =
+        PlatformResourceProfile::custom(4, 16 * 1024).with_max_concurrent_video_jobs(1);
+    let scheduler = JobScheduler::with_domain_registries(
+        Arc::new(doc_reg),
+        Arc::new(img_reg),
+        Arc::new(aud_reg),
+        Arc::new(vid_reg),
+        profile,
+        staging_root.clone(),
+    );
+
+    let (events, make_base_cb) = make_event_collector();
+    let make_cb = || {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    // Submit 3 video jobs BEFORE any non-video jobs so throttling is proven under head-of-line blocking.
+    scheduler.submit_video_batch(
+        vec![
+            build_video_request("vid-1", &vid_1, Some(VideoFormat::Mp4), VideoFormat::Webm, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("vid-2", &vid_2, Some(VideoFormat::Mp4), VideoFormat::Webm, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("vid-3", &vid_3, Some(VideoFormat::Mp4), VideoFormat::Webm, Some(&output_dir), VideoConversionOptions::default()),
+        ],
+        make_base_cb,
+    );
+
+    // Wait for the first video job to enter the engine, then confirm v2/v3 stay throttled.
+    {
+        let (lock, condvar) = &*video_started;
+        let mut count = lock.lock().expect("lock video started");
+        while *count < 1 {
+            let (next, _) = condvar
+                .wait_timeout(count, Duration::from_secs(5))
+                .expect("wait video start");
+            count = next;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(*current_active.lock().expect("cur"), 1);
+    assert_eq!(*peak_active.lock().expect("peak"), 1);
+
+    // Submit Document, Image, and Audio jobs; all 3 must bypass the throttled video jobs immediately.
+    scheduler.submit_batch(
+        vec![build_request("doc-1", &doc_path, Some(DocFormat::Txt), DocFormat::Md, Some(&output_dir))],
+        make_cb(),
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request("img-1", &img_path, Some(ImageFormat::Png), ImageFormat::Webp, Some(&output_dir), ImageConversionOptions::default())],
+        make_cb(),
+    );
+    scheduler.submit_audio_batch(
+        vec![build_audio_request("aud-1", &aud_path, Some(AudioFormat::Wav), AudioFormat::Flac, Some(&output_dir), AudioConversionOptions::default())],
+        make_cb(),
+    );
+
+    let mid = wait_for_terminal_events(&events, 3, Duration::from_secs(5));
+    for id in ["doc-1", "img-1", "aud-1"] {
+        assert!(
+            mid.iter()
+                .any(|e| matches!(e, JobProgressEvent::Completed { job_id, .. } if job_id == id)),
+            "expected {id} to complete while video jobs remain gated: {mid:?}"
+        );
+    }
+    assert_eq!(*current_active.lock().expect("cur"), 1);
+    assert_eq!(*peak_active.lock().expect("peak"), 1);
+
+    // Release video gate; all 3 video jobs finish one at a time.
+    {
+        let (lock, condvar) = &*gate;
+        *lock.lock().expect("lock video gate") = true;
+        condvar.notify_all();
+    }
+
+    let final_events = wait_for_terminal_events(&events, 6, Duration::from_secs(10));
+    assert_eq!(*peak_active.lock().expect("peak"), 1);
+    assert_eq!(*current_active.lock().expect("cur"), 0);
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for id in ["vid-1", "vid-2", "vid-3"] {
+        assert!(
+            final_events
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Completed { job_id, .. } if job_id == id)),
+            "expected {id} completed: {final_events:?}"
+        );
+    }
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_cancel_jobs_cancels_video_without_disrupting_other_domains() {
+    let work = TestDir::new("scoped-cancel-4-domain");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let doc_1 = work.path().join("d1.txt");
+    let doc_2 = work.path().join("d2.txt");
+    let img_1 = work.path().join("i1.png");
+    let img_2 = work.path().join("i2.png");
+    let aud_1 = work.path().join("a1.wav");
+    let aud_2 = work.path().join("a2.wav");
+    let vid_1 = work.path().join("v1.mp4");
+    let vid_2 = work.path().join("v2.mp4");
+    for path in [&doc_1, &doc_2, &img_1, &img_2, &aud_1, &aud_2, &vid_1, &vid_2] {
+        fs::write(path, b"fixture").expect("write fixture");
+    }
+
+    let doc_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let img_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let aud_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let vid_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let doc_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let img_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let aud_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut doc_reg = ConverterRegistry::new();
+    doc_reg.register_reader(Arc::new(GatedDocumentReader {
+        started: Arc::clone(&doc_started),
+        gate: Arc::clone(&doc_gate),
+    }));
+    doc_reg.register_writer(Arc::new(SimpleMdWriter)).expect("md writer");
+
+    let mut img_reg = ImageConverterRegistry::new();
+    img_reg.register_reader(Arc::new(GatedImageReader {
+        started: Arc::clone(&img_started),
+        gate: Arc::clone(&img_gate),
+    }));
+    img_reg
+        .register_writer(Arc::new(SimpleWebpStubWriter))
+        .expect("webp writer");
+
+    let mut aud_reg = AudioConverterRegistry::new();
+    aud_reg.register_decoder(Arc::new(GatedAudioDecoder {
+        started: Arc::clone(&aud_started),
+        gate: Arc::clone(&aud_gate),
+    }));
+    aud_reg
+        .register_encoder(Arc::new(SimpleFlacStubEncoder))
+        .expect("flac encoder");
+
+    let mut vid_reg = VideoConverterRegistry::new();
+    vid_reg.register_direct_engine(Arc::new(SlowCancellableVideoEngine {
+        started: Arc::clone(&vid_started),
+    }));
+
+    let scheduler = JobScheduler::with_domain_registries(
+        Arc::new(doc_reg),
+        Arc::new(img_reg),
+        Arc::new(aud_reg),
+        Arc::new(vid_reg),
+        PlatformResourceProfile::custom(4, 16 * 1024),
+        staging_root.clone(),
+    );
+
+    let (events, first_cb) = make_event_collector();
+    let make_cb = || {
+        let writer = Arc::clone(&events);
+        move |event: JobProgressEvent| {
+            let (lock, condvar) = &*writer;
+            let mut guard = lock.lock().expect("lock events");
+            guard.push(event);
+            condvar.notify_all();
+        }
+    };
+
+    scheduler.submit_batch(
+        vec![build_request("doc-1", &doc_1, Some(DocFormat::Txt), DocFormat::Md, Some(&output_dir))],
+        first_cb,
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request("img-1", &img_1, Some(ImageFormat::Png), ImageFormat::Webp, Some(&output_dir), ImageConversionOptions::default())],
+        make_cb(),
+    );
+    scheduler.submit_audio_batch(
+        vec![build_audio_request("aud-1", &aud_1, Some(AudioFormat::Wav), AudioFormat::Flac, Some(&output_dir), AudioConversionOptions::default())],
+        make_cb(),
+    );
+    scheduler.submit_video_batch(
+        vec![build_video_request("vid-1", &vid_1, Some(VideoFormat::Mp4), VideoFormat::Webm, Some(&output_dir), VideoConversionOptions::default())],
+        make_cb(),
+    );
+
+    for (label, started) in [
+        ("doc", &doc_started),
+        ("img", &img_started),
+        ("aud", &aud_started),
+        ("vid", &vid_started),
+    ] {
+        let (lock, condvar) = &**started;
+        let mut count = lock.lock().expect("lock started");
+        while *count < 1 {
+            let (next, _) = condvar
+                .wait_timeout(count, Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("wait {label} start"));
+            count = next;
+        }
+    }
+
+    scheduler.submit_batch(
+        vec![build_request("doc-2", &doc_2, Some(DocFormat::Txt), DocFormat::Md, Some(&output_dir))],
+        make_cb(),
+    );
+    scheduler.submit_image_batch(
+        vec![build_image_request("img-2", &img_2, Some(ImageFormat::Png), ImageFormat::Webp, Some(&output_dir), ImageConversionOptions::default())],
+        make_cb(),
+    );
+    scheduler.submit_audio_batch(
+        vec![build_audio_request("aud-2", &aud_2, Some(AudioFormat::Wav), AudioFormat::Flac, Some(&output_dir), AudioConversionOptions::default())],
+        make_cb(),
+    );
+    scheduler.submit_video_batch(
+        vec![build_video_request("vid-2", &vid_2, Some(VideoFormat::Mp4), VideoFormat::Webm, Some(&output_dir), VideoConversionOptions::default())],
+        make_cb(),
+    );
+
+    let canceled = scheduler.cancel_jobs(&[
+        "vid-1".to_string(),
+        "vid-2".to_string(),
+        "vid-2".to_string(),
+        "missing".to_string(),
+    ]);
+    assert_eq!(canceled, 2);
+
+    for gate in [&doc_gate, &img_gate, &aud_gate] {
+        let (lock, condvar) = &**gate;
+        *lock.lock().expect("lock gate") = true;
+        condvar.notify_all();
+    }
+
+    let captured = wait_for_terminal_events(&events, 8, Duration::from_secs(10));
+    assert_eq!(scheduler.active_job_count(), 0);
+
+    for vid_id in ["vid-1", "vid-2"] {
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, JobProgressEvent::Canceled { job_id } if job_id == vid_id)),
+            "expected {vid_id} canceled: {captured:?}"
+        );
+    }
+    for ok_id in ["doc-1", "doc-2", "img-1", "img-2", "aud-1", "aud-2"] {
+        let output_path = captured
+            .iter()
+            .find_map(|e| match e {
+                JobProgressEvent::Completed {
+                    job_id,
+                    output_path,
+                    ..
+                } if job_id == ok_id => Some(output_path),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected {ok_id} completed: {captured:?}"));
+        assert!(output_path.exists());
+    }
+
+    assert!(!output_dir.join("v1.webm").exists());
+    assert!(!output_dir.join("v2.webm").exists());
+    assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
+}
+
+#[test]
+fn scheduler_classifies_video_errors_and_enforces_profile_safety_limits() {
+    let work = TestDir::new("video-errors");
+    let staging_root = work.path().join("staging");
+    let output_dir = work.path().join("out");
+    fs::create_dir_all(&staging_root).expect("create staging");
+    fs::create_dir_all(&output_dir).expect("create out");
+
+    let small_gif = work.path().join("small.gif");
+    fs::write(&small_gif, build_animated_gif_bytes(16, 16, 2, 10)).expect("write small gif");
+
+    let large_gif = work.path().join("large.gif");
+    fs::write(&large_gif, build_animated_gif_bytes(32, 32, 2, 10)).expect("write large gif");
+
+    let audio_only_webm = work.path().join("voice.webm");
+    fs::write(&audio_only_webm, build_audio_only_webm_bytes()).expect("write audio webm");
+
+    let corrupt_mp4 = work.path().join("corrupt.mp4");
+    fs::write(
+        &corrupt_mp4,
+        b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x10moov\x00\x00",
+    )
+    .expect("write corrupt mp4");
+
+    let unknown_txt = work.path().join("notes.txt");
+    fs::write(&unknown_txt, b"definitely not a video").expect("write txt");
+
+    let tight_limits = VideoSafetyLimits {
+        max_dimension: 24,
+        max_pixels: 576,
+        max_duration_secs: 60,
+        max_gif_frames: 100,
+        max_default_gif_width: 64,
+    };
+    let profile = PlatformResourceProfile::custom(2, 64 * 1024)
+        .with_video_safety_limits(tight_limits);
+    let scheduler = JobScheduler::with_domain_registries(
+        Arc::new(ConverterRegistry::with_builtin_engines()),
+        Arc::new(ImageConverterRegistry::with_builtin_engines()),
+        Arc::new(AudioConverterRegistry::with_builtin_engines()),
+        Arc::new(VideoConverterRegistry::with_builtin_engines()),
+        profile,
+        staging_root.clone(),
+    );
+
+    let invalid_trim_opts = VideoConversionOptions {
+        trim: Some(VideoTrimRange {
+            start_ms: Some(500),
+            end_ms: Some(200),
+        }),
+        ..VideoConversionOptions::default()
+    };
+
+    let (events, callback) = make_event_collector();
+    scheduler.submit_video_batch(
+        vec![
+            build_video_request("ok-small", &small_gif, Some(VideoFormat::Gif), VideoFormat::Mp4, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("err-dim", &large_gif, Some(VideoFormat::Gif), VideoFormat::Mp4, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("err-trim", &small_gif, Some(VideoFormat::Gif), VideoFormat::Mp4, Some(&output_dir), invalid_trim_opts),
+            build_video_request("err-no-video", &audio_only_webm, Some(VideoFormat::Webm), VideoFormat::Mp4, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("err-malformed", &corrupt_mp4, Some(VideoFormat::Mp4), VideoFormat::Mkv, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("err-unknown", &unknown_txt, None, VideoFormat::Mp4, Some(&output_dir), VideoConversionOptions::default()),
+            build_video_request("err-ts-target", &small_gif, Some(VideoFormat::Gif), VideoFormat::Ts, Some(&output_dir), VideoConversionOptions::default()),
+        ],
+        callback,
+    );
+
+    let captured = wait_for_terminal_events(&events, 7, Duration::from_secs(30));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Completed { job_id, output_size, .. }
+            if job_id == "ok-small" && *output_size > 0
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-dim" && *error_code == JobErrorCode::VideoDimensionsTooLarge
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-trim" && *error_code == JobErrorCode::InvalidVideoTrimRange
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, message }
+            if job_id == "err-no-video"
+                && *error_code == JobErrorCode::NoVideoTrack
+                && message.contains("Audio tab")
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-malformed" && *error_code == JobErrorCode::MalformedVideo
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-unknown" && *error_code == JobErrorCode::UnsupportedFormat
+    )));
+    assert!(captured.iter().any(|e| matches!(
+        e,
+        JobProgressEvent::Failed { job_id, error_code, .. }
+            if job_id == "err-ts-target" && *error_code == JobErrorCode::UnsupportedConversion
+    )));
+
+    let (codec_code, codec_msg) = classify_error(&ToolkitError::UnsupportedVideoCodec {
+        format: VideoFormat::Flv,
+        codec: "H.263".to_string(),
+    });
+    assert_eq!(codec_code, JobErrorCode::UnsupportedVideoCodec);
+    assert!(codec_msg.contains("H.263") && codec_msg.contains("FLV"));
+
+    let (dur_code, dur_msg) = classify_error(&ToolkitError::VideoDurationTooLong {
+        duration_secs: 8_000,
+        max_duration_secs: 7_200,
+    });
+    assert_eq!(dur_code, JobErrorCode::VideoDurationTooLong);
+    assert!(dur_msg.contains("2 hours"));
+
+    let (size_code, size_msg) = classify_error(&ToolkitError::VideoOutputTooLarge {
+        format: VideoFormat::Avi,
+        max_bytes: 4 * 1024 * 1024 * 1024,
+    });
+    assert_eq!(size_code, JobErrorCode::VideoOutputTooLarge);
+    assert!(size_msg.contains("4 GiB") && size_msg.contains("AVI"));
+
+    let (dim_code, dim_msg) = classify_error(&ToolkitError::VideoDimensionsTooLarge {
+        width: 8_192,
+        height: 4_320,
+        max_dimension: 4_096,
+        max_pixels: 8_900_000,
+    });
+    assert_eq!(dim_code, JobErrorCode::VideoDimensionsTooLarge);
+    assert!(dim_msg.contains("8.9 MP"));
+
+    let (trim_code, trim_msg) = classify_error(&ToolkitError::InvalidVideoTrimRange {
+        start_ms: 5_000,
+        end_ms: Some(2_000),
+    });
+    assert_eq!(trim_code, JobErrorCode::InvalidVideoTrimRange);
+    assert!(trim_msg.contains("2000") && trim_msg.contains("5000"));
+
+    let (trim_dur_code, trim_dur_msg) = classify_error(&ToolkitError::InvalidVideoTrimRange {
+        start_ms: 10_000,
+        end_ms: None,
+    });
+    assert_eq!(trim_dur_code, JobErrorCode::InvalidVideoTrimRange);
+    assert!(trim_dur_msg.contains("duration"));
 
     assert_eq!(fs::read_dir(&staging_root).expect("read staging").count(), 0);
 }
