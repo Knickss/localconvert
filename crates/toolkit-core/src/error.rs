@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::formats::{AudioFormat, DocFormat, ImageFormat};
+use crate::formats::{AudioFormat, DocFormat, ImageFormat, VideoFormat};
 
 #[derive(Debug, Error)]
 pub enum ToolkitError {
@@ -101,6 +101,53 @@ pub enum ToolkitError {
 
     #[error("Encoded {format} output exceeds container size limit ({max_bytes} bytes)")]
     AudioOutputTooLarge { format: AudioFormat, max_bytes: u64 },
+
+    #[error("Unsupported or unrecognized video format")]
+    UnsupportedVideoFormat,
+
+    #[error("Conversion from {source_format} to {target_format} is not supported")]
+    UnsupportedVideoConversion {
+        source_format: VideoFormat,
+        target_format: VideoFormat,
+    },
+
+    #[error("No video engine registered for {source_format} to {target_format}")]
+    MissingVideoEngine {
+        source_format: VideoFormat,
+        target_format: VideoFormat,
+    },
+
+    #[error("Cannot register a writer for input-only video format {0}")]
+    CannotRegisterInputOnlyVideoWriter(VideoFormat),
+
+    #[error("Malformed {format} video: {reason}")]
+    MalformedVideo { format: VideoFormat, reason: String },
+
+    #[error("Unsupported {format} video codec: {codec}")]
+    UnsupportedVideoCodec { format: VideoFormat, codec: String },
+
+    #[error("The {format} container contains no video track")]
+    NoVideoTrack { format: VideoFormat },
+
+    #[error("Video dimensions {width}x{height} exceed safety limits (max dimension {max_dimension}px, max {max_pixels} pixels)")]
+    VideoDimensionsTooLarge {
+        width: u32,
+        height: u32,
+        max_dimension: u32,
+        max_pixels: u64,
+    },
+
+    #[error("Video duration ({duration_secs}s) exceeds safety limit ({max_duration_secs}s)")]
+    VideoDurationTooLong {
+        duration_secs: u64,
+        max_duration_secs: u64,
+    },
+
+    #[error("Encoded {format} output exceeds container size limit ({max_bytes} bytes)")]
+    VideoOutputTooLarge { format: VideoFormat, max_bytes: u64 },
+
+    #[error("Invalid video trim range (start {start_ms}ms, end {end_ms:?})")]
+    InvalidVideoTrimRange { start_ms: u64, end_ms: Option<u64> },
 
     #[error("Operation canceled")]
     Canceled,

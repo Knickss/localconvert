@@ -7,17 +7,19 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_opener::OpenerExt;
 use toolkit_core::engines::{
     AudioConversionOptions, AudioConverterRegistry, ConversionOptions, ConverterRegistry,
-    ImageConversionOptions, ImageConverterRegistry,
+    ImageConversionOptions, ImageConverterRegistry, VideoConversionOptions,
+    VideoConverterRegistry,
 };
 use toolkit_core::formats::{
     AudioCapabilityMatrix, AudioFormat, CapabilityMatrix, DocFormat, ImageCapabilityMatrix,
-    ImageFormat,
+    ImageFormat, VideoCapabilityMatrix, VideoFormat,
 };
 use toolkit_core::io::{default_staging_root, sweep_orphaned_staging_dirs, InputSource};
 use toolkit_core::jobs::{
-    inspect_local_audio_paths, inspect_local_image_paths, inspect_local_paths, AudioFileInspection,
-    AudioJobRequest, FileInspection, ImageFileInspection, ImageJobRequest, JobProgressEvent,
-    JobRequest, JobScheduler, PlatformResourceProfile,
+    inspect_local_audio_paths, inspect_local_image_paths, inspect_local_paths,
+    inspect_local_video_paths, AudioFileInspection, AudioJobRequest, FileInspection,
+    ImageFileInspection, ImageJobRequest, JobProgressEvent, JobRequest, JobScheduler,
+    PlatformResourceProfile, VideoFileInspection, VideoJobRequest,
 };
 
 struct AppState {
@@ -60,6 +62,18 @@ struct AudioBatchConversionRequest {
     options: AudioConversionOptions,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoBatchConversionRequest {
+    job_id: String,
+    source_path: String,
+    source_format: Option<VideoFormat>,
+    target_format: VideoFormat,
+    output_dir: Option<String>,
+    #[serde(default)]
+    options: VideoConversionOptions,
+}
+
 #[tauri::command]
 fn get_conversion_matrix() -> CapabilityMatrix {
     CapabilityMatrix::default()
@@ -73,6 +87,11 @@ fn get_image_conversion_matrix() -> ImageCapabilityMatrix {
 #[tauri::command]
 fn get_audio_conversion_matrix() -> AudioCapabilityMatrix {
     AudioCapabilityMatrix::default()
+}
+
+#[tauri::command]
+fn get_video_conversion_matrix() -> VideoCapabilityMatrix {
+    VideoCapabilityMatrix::default()
 }
 
 #[tauri::command]
@@ -94,6 +113,13 @@ async fn inspect_audio_files(paths: Vec<String>) -> Result<Vec<AudioFileInspecti
     tauri::async_runtime::spawn_blocking(move || inspect_local_audio_paths(&paths))
         .await
         .map_err(|err| format!("Failed to inspect audio files: {err}"))
+}
+
+#[tauri::command]
+async fn inspect_video_files(paths: Vec<String>) -> Result<Vec<VideoFileInspection>, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_local_video_paths(&paths))
+        .await
+        .map_err(|err| format!("Failed to inspect video files: {err}"))
 }
 
 #[tauri::command]
@@ -181,6 +207,34 @@ fn start_audio_batch_conversion(
 }
 
 #[tauri::command]
+fn start_video_batch_conversion(
+    state: State<'_, AppState>,
+    requests: Vec<VideoBatchConversionRequest>,
+    on_progress: Channel<JobProgressEvent>,
+) -> Result<Vec<String>, String> {
+    let job_requests: Vec<VideoJobRequest> = requests
+        .into_iter()
+        .map(|req| VideoJobRequest {
+            job_id: req.job_id,
+            input: InputSource::from_path(req.source_path),
+            source_format: req.source_format,
+            target_format: req.target_format,
+            output_dir: req
+                .output_dir
+                .filter(|dir| !dir.trim().is_empty())
+                .map(PathBuf::from),
+            options: req.options,
+        })
+        .collect();
+
+    let job_ids = state.scheduler.submit_video_batch(job_requests, move |event| {
+        let _ = on_progress.send(event);
+    });
+
+    Ok(job_ids)
+}
+
+#[tauri::command]
 fn cancel_job(state: State<'_, AppState>, job_id: String) -> bool {
     state.scheduler.cancel_job(&job_id)
 }
@@ -229,11 +283,13 @@ pub fn run() {
             let registry = Arc::new(ConverterRegistry::with_builtin_engines());
             let image_registry = Arc::new(ImageConverterRegistry::with_builtin_engines());
             let audio_registry = Arc::new(AudioConverterRegistry::with_builtin_engines());
+            let video_registry = Arc::new(VideoConverterRegistry::with_builtin_engines());
             let profile = PlatformResourceProfile::for_current_platform();
-            let scheduler = Arc::new(JobScheduler::with_all_registries(
+            let scheduler = Arc::new(JobScheduler::with_domain_registries(
                 registry,
                 image_registry,
                 audio_registry,
+                video_registry,
                 profile,
                 staging_root,
             ));
@@ -245,12 +301,15 @@ pub fn run() {
             get_conversion_matrix,
             get_image_conversion_matrix,
             get_audio_conversion_matrix,
+            get_video_conversion_matrix,
             inspect_files,
             inspect_image_files,
             inspect_audio_files,
+            inspect_video_files,
             start_batch_conversion,
             start_image_batch_conversion,
             start_audio_batch_conversion,
+            start_video_batch_conversion,
             cancel_job,
             cancel_jobs,
             cancel_all_jobs,
@@ -774,6 +833,245 @@ mod tests {
                 .expect("serialize AudioOutputTooLarge")
                 .as_str(),
             Some("audio_output_too_large")
+        );
+    }
+
+    #[test]
+    fn video_conversion_matrix_serializes_with_expected_camel_case_schema() {
+        let matrix = get_video_conversion_matrix();
+        let value = serde_json::to_value(&matrix).expect("serialize VideoCapabilityMatrix");
+
+        let formats = value
+            .get("formats")
+            .and_then(|v| v.as_array())
+            .expect("formats array");
+        assert_eq!(formats.len(), 9);
+
+        let mp4 = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("mp4"))
+            .expect("mp4 format");
+        assert!(mp4.get("displayName").is_some());
+        assert!(mp4.get("primaryExtension").is_some());
+        assert_eq!(mp4.get("isOutputSupported").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(mp4.get("supportsAudio").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            mp4.get("supportsStreamCopy").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(mp4.get("defaultTarget").and_then(|v| v.as_str()), Some("webm"));
+        assert_eq!(mp4.get("role").and_then(|v| v.as_str()), Some("two_way"));
+
+        let gif = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("gif"))
+            .expect("gif format");
+        assert_eq!(gif.get("supportsAudio").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(gif.get("supportsStreamCopy").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(gif.get("defaultTarget").and_then(|v| v.as_str()), Some("mp4"));
+        assert_eq!(gif.get("role").and_then(|v| v.as_str()), Some("two_way"));
+
+        let three_gp = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("3gp"))
+            .expect("3gp format");
+        assert_eq!(three_gp.get("role").and_then(|v| v.as_str()), Some("input_only"));
+        assert_eq!(
+            three_gp.get("isOutputSupported").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            three_gp.get("defaultTarget").and_then(|v| v.as_str()),
+            Some("mp4")
+        );
+
+        let ts = formats
+            .iter()
+            .find(|f| f.get("id").and_then(|v| v.as_str()) == Some("ts"))
+            .expect("ts format");
+        assert_eq!(ts.get("role").and_then(|v| v.as_str()), Some("input_only"));
+        assert_eq!(ts.get("isOutputSupported").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            ts.get("supportsStreamCopy").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let pairs = value
+            .get("pairs")
+            .and_then(|v| v.as_array())
+            .expect("pairs array");
+        assert_eq!(pairs.len(), 48);
+
+        let first_pair = pairs.first().expect("first pair");
+        assert!(first_pair.get("sourceFormat").is_some());
+        assert!(first_pair.get("targetFormat").is_some());
+        assert!(first_pair.get("sourceRole").is_some());
+        assert!(first_pair.get("engineTier").is_some());
+        assert!(first_pair.get("configurableOptions").is_some());
+        assert_eq!(
+            first_pair.get("engineTier").and_then(|v| v.as_str()),
+            Some("embedded")
+        );
+    }
+
+    #[test]
+    fn video_file_inspection_serializes_with_expected_camel_case_schema() {
+        let inspection = VideoFileInspection {
+            path: "D:\\videos\\clip.mov".to_string(),
+            name: "clip.mov".to_string(),
+            parent_dir: Some("D:\\videos".to_string()),
+            size_bytes: Some(25_794_969),
+            detected_format: Some(VideoFormat::Mov),
+            source_role: Some(FormatRole::TwoWay),
+            default_target: Some(VideoFormat::Mp4),
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: Some(84_000),
+            fps: Some(29.97),
+            frame_count: Some(2517),
+            video_codec: Some("HEVC".to_string()),
+            audio_codec: Some("AAC".to_string()),
+            has_audio_track: true,
+            supported: true,
+            is_directory: false,
+            error: None,
+        };
+        let value = serde_json::to_value(&inspection).expect("serialize VideoFileInspection");
+        let obj = value.as_object().expect("json object");
+        assert_eq!(obj.len(), 18);
+        assert_eq!(obj.get("path").and_then(|v| v.as_str()), Some("D:\\videos\\clip.mov"));
+        assert_eq!(obj.get("name").and_then(|v| v.as_str()), Some("clip.mov"));
+        assert_eq!(obj.get("parentDir").and_then(|v| v.as_str()), Some("D:\\videos"));
+        assert_eq!(obj.get("sizeBytes").and_then(|v| v.as_u64()), Some(25_794_969));
+        assert_eq!(obj.get("detectedFormat").and_then(|v| v.as_str()), Some("mov"));
+        assert_eq!(obj.get("sourceRole").and_then(|v| v.as_str()), Some("two_way"));
+        assert_eq!(obj.get("defaultTarget").and_then(|v| v.as_str()), Some("mp4"));
+        assert_eq!(obj.get("width").and_then(|v| v.as_u64()), Some(1920));
+        assert_eq!(obj.get("height").and_then(|v| v.as_u64()), Some(1080));
+        assert_eq!(obj.get("durationMs").and_then(|v| v.as_u64()), Some(84_000));
+        assert_eq!(obj.get("fps").and_then(|v| v.as_f64()), Some(29.97));
+        assert_eq!(obj.get("frameCount").and_then(|v| v.as_u64()), Some(2517));
+        assert_eq!(obj.get("videoCodec").and_then(|v| v.as_str()), Some("HEVC"));
+        assert_eq!(obj.get("audioCodec").and_then(|v| v.as_str()), Some("AAC"));
+        assert_eq!(obj.get("hasAudioTrack").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(obj.get("supported").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(obj.get("isDirectory").and_then(|v| v.as_bool()), Some(false));
+        assert!(obj.get("error").is_some_and(serde_json::Value::is_null));
+    }
+
+    #[test]
+    fn video_batch_conversion_request_deserializes_camel_case_with_defaults() {
+        use toolkit_core::engines::{VideoQualityPreset, VideoResolutionPreset, VideoTrimRange};
+
+        let full_json = r#"{
+            "jobId": "vid-1",
+            "sourcePath": "D:\\videos\\phone.3gp",
+            "sourceFormat": "3gp",
+            "targetFormat": "mp4",
+            "outputDir": "D:\\out",
+            "options": {
+                "quality": "compact",
+                "resolution": "720p",
+                "fps": 24,
+                "muteAudio": true,
+                "stripMetadata": false,
+                "trim": { "startMs": 1000, "endMs": 5500 },
+                "gifLoop": false
+            }
+        }"#;
+        let full: VideoBatchConversionRequest =
+            serde_json::from_str(full_json).expect("deserialize full video request");
+        assert_eq!(full.job_id, "vid-1");
+        assert_eq!(full.source_format, Some(VideoFormat::ThreeGp));
+        assert_eq!(full.target_format, VideoFormat::Mp4);
+        assert_eq!(full.output_dir.as_deref(), Some("D:\\out"));
+        assert_eq!(full.options.quality, VideoQualityPreset::Compact);
+        assert_eq!(full.options.resolution, VideoResolutionPreset::P720);
+        assert_eq!(full.options.fps, Some(24));
+        assert!(full.options.mute_audio);
+        assert!(!full.options.strip_metadata);
+        assert_eq!(
+            full.options.trim,
+            Some(VideoTrimRange {
+                start_ms: Some(1000),
+                end_ms: Some(5500),
+            })
+        );
+        assert!(!full.options.gif_loop);
+
+        let partial_json = r#"{
+            "jobId": "vid-2",
+            "sourcePath": "D:\\videos\\demo.mkv",
+            "targetFormat": "gif",
+            "options": {
+                "fps": 15
+            }
+        }"#;
+        let partial: VideoBatchConversionRequest =
+            serde_json::from_str(partial_json).expect("deserialize partial video request");
+        assert_eq!(partial.source_format, None);
+        assert_eq!(partial.output_dir, None);
+        assert_eq!(partial.options.quality, VideoQualityPreset::Auto);
+        assert_eq!(partial.options.resolution, VideoResolutionPreset::Original);
+        assert_eq!(partial.options.fps, Some(15));
+        assert!(!partial.options.mute_audio);
+        assert!(partial.options.strip_metadata);
+        assert_eq!(partial.options.trim, None);
+        assert!(partial.options.gif_loop);
+
+        let minimal_json = r#"{
+            "jobId": "vid-3",
+            "sourcePath": "D:\\videos\\stream.ts",
+            "targetFormat": "webm"
+        }"#;
+        let minimal: VideoBatchConversionRequest =
+            serde_json::from_str(minimal_json).expect("deserialize minimal video request");
+        assert_eq!(minimal.options, VideoConversionOptions::default());
+    }
+
+    #[test]
+    fn video_job_error_codes_serialize_as_snake_case() {
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::NoVideoTrack)
+                .expect("serialize NoVideoTrack")
+                .as_str(),
+            Some("no_video_track")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::MalformedVideo)
+                .expect("serialize MalformedVideo")
+                .as_str(),
+            Some("malformed_video")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::UnsupportedVideoCodec)
+                .expect("serialize UnsupportedVideoCodec")
+                .as_str(),
+            Some("unsupported_video_codec")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::VideoDimensionsTooLarge)
+                .expect("serialize VideoDimensionsTooLarge")
+                .as_str(),
+            Some("video_dimensions_too_large")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::VideoDurationTooLong)
+                .expect("serialize VideoDurationTooLong")
+                .as_str(),
+            Some("video_duration_too_long")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::VideoOutputTooLarge)
+                .expect("serialize VideoOutputTooLarge")
+                .as_str(),
+            Some("video_output_too_large")
+        );
+        assert_eq!(
+            serde_json::to_value(JobErrorCode::InvalidVideoTrimRange)
+                .expect("serialize InvalidVideoTrimRange")
+                .as_str(),
+            Some("invalid_video_trim_range")
         );
     }
 }

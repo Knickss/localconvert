@@ -23,6 +23,7 @@ pub mod rtf;
 pub mod tex;
 mod text_util;
 pub mod txt;
+pub mod video;
 mod xml_util;
 
 pub use audio::{
@@ -36,6 +37,14 @@ pub use image::{
     DecodedImage, ImageConversionContext, ImageConversionEngine, ImageConversionOptions,
     ImageConverterRegistry, ImageReader, ImageResizeSpec, ImageSafetyLimits, ImageWriter,
     RgbColor,
+};
+pub use video::{
+    AudioTrackConfig, DemuxedPacket, DirectVideoEngine, RgbaFrame, TrackKind, VideoContainerInfo,
+    VideoConversionContext, VideoConversionOptions, VideoConverterRegistry, VideoDemuxStream,
+    VideoDemuxer, VideoFrameDecodeSession, VideoFrameDecoder, VideoFrameEncodeSession,
+    VideoFrameEncoder, VideoMediaSource, VideoMuxStream, VideoMuxer, VideoQualityPreset,
+    VideoResolutionPreset, VideoSafetyLimits, VideoTrackConfig, VideoTrimRange, Yuv420Frame,
+    DEFAULT_GIF_FPS, MAX_VIDEO_FPS, MIN_VIDEO_FPS,
 };
 
 pub trait ReadSeek: Read + Seek {}

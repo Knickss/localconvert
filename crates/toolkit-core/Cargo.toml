@@ -3,15 +3,19 @@ name = "toolkit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform offline document, image, and audio conversion core for LocalConvert"
+description = "Cross-platform offline document, image, audio, and video conversion core for LocalConvert"
 
 [dependencies]
 base64 = "0.23"
 cfb = "0.14"
+color_quant = "1.1"
 encoding_rs = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+gif = "0.14"
 html5ever = "0.40"
 heifer = { version = "1", default-features = false, features = ["heic", "avif"] }
+heifer-av1-dec = "1.10"
+heifer-hevc-dec = "1.11"
 hound = "3.5"
 ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
@@ -28,8 +32,10 @@ rubato = "0.16"
 rusty-opus = "1.2"
 rusty_aac = "2.3"
 rusty_flac = "0.6"
+rusty_h264 = { version = "1.0", default-features = false, features = ["std", "asm"] }
 rusty_mp3 = "1.8"
 rusty_vorbis = "0.6"
+rusty_vp9 = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 snap = "1.1"
 symphonia = { version = "0.5", default-features = false, features = ["pcm", "adpcm", "wav", "aiff", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac", "alac", "mkv"] }
@@ -38,7 +44,11 @@ typst = "=0.15.1"
 typst-assets = { version = "=0.15.1", features = ["fonts"] }
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
+vp8-decoder = "0.1"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 heifer = { version = "1", default-features = false, features = ["heic", "avif", "encoder"] }
+heifer-hevc-enc = "1.11"
+oxideav-vp8 = { version = "0.2", default-features = false }
+rav1e = { version = "0.8", default-features = false }

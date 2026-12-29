@@ -10,6 +10,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { AudioPage } from "@/features/audio/AudioPage";
 import { DocumentsPage } from "@/features/documents/DocumentsPage";
 import { ImagesPage } from "@/features/images/ImagesPage";
+import { VideoPage } from "@/features/video/VideoPage";
 
 export function App() {
   const [activeCategory, setActiveCategory] =
@@ -52,6 +53,13 @@ export function App() {
             className={activeCategory === "audio" ? undefined : "hidden"}
           >
             <AudioPage isActive={activeCategory === "audio"} />
+          </div>
+          <div
+            hidden={activeCategory !== "video"}
+            aria-hidden={activeCategory !== "video"}
+            className={activeCategory === "video" ? undefined : "hidden"}
+          >
+            <VideoPage isActive={activeCategory === "video"} />
           </div>
         </main>
       </div>

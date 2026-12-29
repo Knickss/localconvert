@@ -3,11 +3,12 @@ name = "localconvert"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Offline local document, image, and audio converter built with Tauri v2 and Rust"
+description = "Offline local document, image, audio, and video converter built with Tauri v2 and Rust"
 
 [lib]
 name = "localconvert_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Omit "staticlib" (only needed for iOS) to avoid emitting multi-GB debug .lib archives on Windows.
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

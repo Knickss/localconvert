@@ -22,7 +22,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "documents", label: "Documents", icon: FileText, available: true },
   { id: "images", label: "Images", icon: Image, available: true },
   { id: "audio", label: "Audio", icon: Music, available: true },
-  { id: "video", label: "Video", icon: Video, available: false },
+  { id: "video", label: "Video", icon: Video, available: true },
 ];
 
 export interface SidebarNavProps {
